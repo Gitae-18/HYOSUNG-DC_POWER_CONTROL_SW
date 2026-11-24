@@ -75,8 +75,13 @@ check("D0100 ← 0, D1302 ← 3 (패턴 운전)", nex.writes[-2:] == [(100, 0), 
 c.stop()
 check("D1303 ← 4 (STOP)", nex.writes[-1] == (1303, 4))
 nex.set(12, 0x0002)
-check("센서 B.OUT → 에러 문자열", "온도 센서 B.OUT" in c.read().error, c.read().error)
+nex.set(13, 0x0002)
+r_bad = c.read()
+check("온·습도 센서 B.OUT → 에러 + PV 무효",
+      "온도 센서 B.OUT" in r_bad.error and "습도 센서 B.OUT" in r_bad.error
+      and not r_bad.valid_t and not r_bad.valid_h, r_bad)
 nex.set(12, 0)
+nex.set(13, 0)
 nex.set(85, 1)
 nex.set(86, 0x0004)
 check("DI 에러 DI3", "DI3" in c.read().error, c.read().error)
@@ -120,6 +125,23 @@ except devices.DeviceError as e:
 p1.close()
 p3.close()
 
+print("3-1) USP RS-232 단독 드라이버")
+usp232 = E.UspBusEmu(addrs=(1,), require_caddr=False)
+usp232.dev[1].idn = "UNICORN TECH,USP40VDC3000W,0152912024000017,V100R101C12,V100R101C22"
+usp232.dev[1].v, usp232.dev[1].c = 0.0, 121.0
+usp232.dev[1].out, usp232.dev[1].alarm = True, "0"
+devices.SERIAL_FACTORY = E.factory(usp232, nex, usp_port="COM3")
+bus232 = UspBus("COM3", addressed=False)
+p232 = UspPowerSupply(bus232, 1)
+p232.open()
+check("CADDR 없이 UNICORN *IDN? 응답", p232.identify().startswith("UNICORN TECH,USP40VDC3000W"), p232.identify())
+check("*IDN? 콤마 5개 필드 파싱", len(p232.idn_fields) == 5, p232.idn_fields)
+check("VOLT?=00.000 / CURR?=121.000 매핑", (p232.last.cv, p232.last.cc) == (0.0, 121.0), p232.last)
+check("RS-232 송신 5개 — CADDR 없음", usp232.n_tx == 5, usp232.n_tx)
+r232 = p232.read()
+check("OUTP?=1 / ASWRS?=0 / MEAS=0 매핑", r232.on and not r232.alarm and r232.v == 0.0 and r232.a == 0.0, r232)
+p232.close()
+
 print("4) DeviceHub + 실제 드라이버 (에뮬레이터)")
 from PySide6.QtCore import QCoreApplication  # noqa: E402
 app = QCoreApplication(sys.argv)
@@ -131,6 +153,7 @@ nex2, usp2 = E.NexEmu(), E.UspBusEmu(addrs=(1, 2, 3, 4, 5))
 devices.SERIAL_FACTORY = E.factory(usp2, nex2)
 cfg = Config()
 cfg.simulate = False
+cfg.psu_mode = "rs485"
 cfg.sim_demo_on = []
 cfg.data_dir = os.path.join(os.environ["HYOSUNG_HMI_HOME"], "Data")
 cfg.powers[4].enabled = False                          # P05 미사용

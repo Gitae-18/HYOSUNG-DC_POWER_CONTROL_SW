@@ -10,3 +10,8 @@ dependencies = [
     "pyserial>=3.5",
     "pyside6>=6.6",
 ]
+
+[dependency-groups]
+build = [
+    "pyinstaller>=6.0",
+]

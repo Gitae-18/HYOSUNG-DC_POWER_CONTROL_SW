@@ -12,7 +12,7 @@ H = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."); sys.path.ins
 D = HOME
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel
 from PySide6.QtGui import QFont
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QPoint
 from PySide6.QtTest import QTest
 app = QApplication(sys.argv); app.setFont(QFont("Malgun Gothic" if sys.platform == "win32" else "Noto Sans CJK KR", 10))
 from presentation.styling import resources as R, theme; R.apply_app_identity(app, "t"); app.setStyleSheet(theme.QSS.replace("'Malgun Gothic', ", ""))
@@ -124,6 +124,13 @@ hub.call(hub.set_current_limits, [1], 0.1, 60.0); win.clear_alarms(); pump(4)
 ok(not win.snap["channels"][0]["i_alarm"], "기준 고친 뒤 해제 → 유지")
 # ---- 1 Test Power
 d = dialogs.TestPowerDialog(win, hub, cfg, preselect=sorted(win.sel)); d.resize(940, 640); d.show(); pump(1.3)
+sv_x = d.sp_v.mapTo(d, QPoint(0, 0)).x(); sm_x = d.lim.sp_min.mapTo(d, QPoint(0, 0)).x()
+sa_x = d.sp_a.mapTo(d, QPoint(0, 0)).x(); sx_x = d.lim.sp_max.mapTo(d, QPoint(0, 0)).x()
+b1_x = d.btn_set_values.mapTo(d, QPoint(0, 0)).x(); b2_x = d.btn_set_limits.mapTo(d, QPoint(0, 0)).x()
+ok(abs(sv_x - sm_x) <= 2 and abs(sa_x - sx_x) <= 2,
+   f"Power Test 입력 열 정렬 CV/Min {sv_x}/{sm_x}, CC/Max {sa_x}/{sx_x}")
+ok(abs(b1_x - b2_x) <= 2 and d.btn_set_values.width() == d.btn_set_limits.width(),
+   f"Set Values/기준 적용 버튼 열 정렬 x={b1_x}/{b2_x}")
 ok(d.chs() == sorted(win.sel), f"Test Power 미리 체크 {d.chs()}")
 ok(d.tbl.selectionMode() == d.tbl.SelectionMode.NoSelection, "Ctrl/Shift 선택 없음 (NoSelection)")
 d.tbl.horizontalHeader().sectionClicked.emit(1); pump(0.1); ok(d.chs() == [1, 2, 3, 4, 5, 6], "머리글 = 전체 체크")

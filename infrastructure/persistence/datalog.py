@@ -136,7 +136,8 @@ class DataLogger:
 
     # ---------------------------------------------------------- 공개 API (hub 스레드)
     def chamber(self, t: datetime, r):
-        self.q.put(("chamber", (t, r.pv_t, r.sp_t, r.pv_h, r.sp_h, round(r.mv_t, 1), round(r.mv_h, 1),
+        self.q.put(("chamber", (t, r.pv_t if r.valid_t else None, r.sp_t,
+                                r.pv_h if r.valid_h else None, r.sp_h, round(r.mv_t, 1), round(r.mv_h, 1),
                                 bool(r.running), r.mode, int(r.pattern or 0), int(r.segment or 0), r.error or "")))
 
     def start_run(self, ch: int, func_name: str | None, snapshot: dict | None = None, cfg_info: dict | None = None) -> str:

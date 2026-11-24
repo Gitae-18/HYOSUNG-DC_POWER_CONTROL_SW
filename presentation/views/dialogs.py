@@ -13,12 +13,14 @@ from PySide6.QtCore import Qt, QDateTime
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QTableWidget, QTableWidgetItem,
                                QAbstractItemView, QHeaderView, QDoubleSpinBox, QSpinBox, QRadioButton, QCheckBox,
                                QLineEdit, QDateTimeEdit, QComboBox, QTabWidget, QWidget, QButtonGroup, QFileDialog,
-                               QInputDialog, QFormLayout, QListWidget, QPlainTextEdit)
+                               QFormLayout, QListWidget, QPlainTextEdit)
 
 from presentation.styling import theme as T
 from infrastructure.persistence.datalog import ResultQuery
 from domain.models.function_model import parse_hms
-from presentation.widgets.widgets import Panel, button, label, confirm, info, ask_record, set_state, check_item, checked_rows, setup_check_column, TimeEdit
+from presentation.widgets.widgets import (Panel, PasswordLineEdit, button, label, confirm, info, ask_record,
+                                          set_state, check_item, checked_rows, setup_check_column, TimeEdit,
+                                          password_input)
 from presentation.graphs.graphs import new_plot, GraphTools
 
 
@@ -107,27 +109,44 @@ class TestPowerDialog(QDialog):
         self.lbl_sel = label("", sub=True)
         pl.addWidget(self.lbl_sel)
         v.addWidget(p, 1)
-        f = QHBoxLayout()
-        f.addWidget(QLabel("CV"))
+        # 출력 설정과 전류 기준을 같은 3열 그리드로 구성해 입력칸·버튼 열을 맞춘다.
+        op = Panel("출력 설정 (CV / CC)")
+        ol = op.body_layout("g", 8, 8)
+        self.output_inputs = QWidget()
+        f = QHBoxLayout(self.output_inputs)
+        f.setContentsMargins(0, 0, 0, 0)
+        f.setSpacing(6)
+        lbl_cv, lbl_cc = QLabel("CV"), QLabel("CC")
+        for field_label in (lbl_cv, lbl_cc):
+            field_label.setFixedWidth(54)
+            field_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        f.addWidget(lbl_cv)
         self.sp_v = QDoubleSpinBox(decimals=2, maximum=cfg.psu_v_max, singleStep=0.1, suffix=" V")
         self.sp_a = QDoubleSpinBox(decimals=2, maximum=cfg.psu_i_max, singleStep=0.1, suffix=" A")
+        self.sp_v.setFixedWidth(125)
+        self.sp_a.setFixedWidth(125)
         self.sp_v.setValue(14.0)
         self.sp_a.setValue(min(61.0, cfg.psu_i_max))
         f.addWidget(self.sp_v)
-        f.addSpacing(20)
-        f.addWidget(QLabel("CC"))
+        f.addWidget(lbl_cc)
         f.addWidget(self.sp_a)
-        f.addWidget(label(f"정격 0~{cfg.psu_v_max} V / 0~{cfg.psu_i_max} A", sub=True))
-        f.addStretch(1)
-        f.addWidget(button("Set Values", primary=True, min_w=140, slot=self.set_values))
-        v.addLayout(f)
+        self.btn_set_values = button("Set Values", primary=True, min_w=140, h=34, slot=self.set_values)
+        self.btn_set_values.setFixedWidth(140)
+        ol.addWidget(self.output_inputs, 0, 0)
+        ol.addWidget(label(f"정격 0~{cfg.psu_v_max} V / 0~{cfg.psu_i_max} A", sub=True), 0, 1)
+        ol.addWidget(self.btn_set_values, 0, 2)
+        ol.setColumnStretch(1, 1)
+        v.addWidget(op)
         # 전류 기준 Min/Max (2026-11-13)
         lp = Panel("전류 기준 Min / Max  —  출력 중 전류가 한 번이라도 벗어나면 메인 화면 카드에 알람 ([알람 전체 해제] 전까지 유지)")
-        ll = lp.body_layout("h", 8, 8)
-        self.lim = LimitInput(cfg)
-        ll.addWidget(self.lim)
-        ll.addStretch(1)
-        ll.addWidget(button("기준 적용", primary=True, min_w=140, slot=self.set_limits))
+        ll = lp.body_layout("g", 8, 8)
+        self.lim = LimitInput(cfg, show_hint=False)
+        self.btn_set_limits = button("기준 적용", primary=True, min_w=140, h=34, slot=self.set_limits)
+        self.btn_set_limits.setFixedWidth(140)
+        ll.addWidget(self.lim, 0, 0)
+        ll.addWidget(label("체크 해제 = 그 기준 사용 안 함", sub=True, size=9), 0, 1)
+        ll.addWidget(self.btn_set_limits, 0, 2)
+        ll.setColumnStretch(1, 1)
         v.addWidget(lp)
         h2 = QHBoxLayout()
         h2.addStretch(1)
@@ -236,7 +255,7 @@ class TestPowerDialog(QDialog):
 class LimitInput(QWidget):
     """전류 기준 Min / Max 입력 (각각 체크해야 사용). Test Power · Run Function 공용 (2026-11-13)."""
 
-    def __init__(self, cfg, parent=None):
+    def __init__(self, cfg, parent=None, show_hint=True):
         super().__init__(parent)
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
@@ -247,10 +266,12 @@ class LimitInput(QWidget):
         for cb, sp in ((self.cb_min, self.sp_min), (self.cb_max, self.sp_max)):
             cb.toggled.connect(sp.setEnabled)
             sp.setEnabled(False)
-            sp.setMinimumWidth(110)
+            cb.setFixedWidth(54)
+            sp.setFixedWidth(125)
             h.addWidget(cb)
             h.addWidget(sp)
-        h.addWidget(label("체크 해제 = 그 기준 사용 안 함", sub=True, size=9))
+        if show_hint:
+            h.addWidget(label("체크 해제 = 그 기준 사용 안 함", sub=True, size=9))
 
     def set(self, lo, hi):
         self.cb_min.setChecked(lo is not None)
@@ -695,7 +716,7 @@ class ExitDialog(QDialog):
 class SettingsDialog(QDialog):
     @staticmethod
     def open_with_password(parent, hub, cfg):
-        pw, ok = QInputDialog.getText(parent, "Setup", "관리자 암호", QLineEdit.Password)
+        pw, ok = password_input(parent, "Setup", "관리자 암호")
         if not ok:
             return
         if pw != cfg.admin_password:
@@ -733,9 +754,13 @@ class SettingsDialog(QDialog):
             pl.addWidget(wd)
         pl.addStretch(1)
         wl.addWidget(pn)
-        pp = Panel("USP DC Power ×6  —  RS-485 멀티드롭 · SCPI (CADDR 주소)")
+        pp = Panel("USP DC Power  —  SCPI 시리얼 통신")
         ppl = pp.body_layout()
         row = QHBoxLayout()
+        self.psu_mode = QComboBox()
+        self.psu_mode.addItem("RS-232 단독 (P1 · CADDR 없음)", "rs232")
+        self.psu_mode.addItem("RS-485 멀티드롭 (P1~P6 · CADDR)", "rs485")
+        self.psu_mode.setCurrentIndex(max(0, self.psu_mode.findData(cfg.psu_mode)))
         self.psu_com = QLineEdit(cfg.psu_com)
         self.psu_baud = QComboBox()
         self.psu_baud.addItems(["9600", "19200", "38400", "57600", "115200"])
@@ -746,7 +771,8 @@ class SettingsDialog(QDialog):
         self.psu_term = QComboBox()
         self.psu_term.addItems(["LF (\\n)", "CR+LF (\\r\\n)", "CR (\\r)"])
         self.psu_term.setCurrentIndex({"\n": 0, "\r\n": 1, "\r": 2}.get(cfg.psu_terminator, 0))
-        for lab, wd in [("COM", self.psu_com), ("속도", self.psu_baud), ("패리티", self.psu_par), ("끝 문자", self.psu_term)]:
+        for lab, wd in [("방식", self.psu_mode), ("COM", self.psu_com), ("속도", self.psu_baud),
+                        ("패리티", self.psu_par), ("끝 문자", self.psu_term)]:
             row.addWidget(label(lab, sub=True))
             row.addWidget(wd)
         row.addStretch(1)
@@ -760,8 +786,11 @@ class SettingsDialog(QDialog):
             self.tbl.setItem(i, 2, _item(p.address or i + 1))
             self.tbl.setItem(i, 3, _item("사용" if p.enabled else "미사용"))
         ppl.addWidget(self.tbl)
-        ppl.addWidget(label("이름·주소·사용은 더블클릭해서 고칩니다. 주소는 각 USP 장비 메뉴의 RS-485 주소와 같아야 합니다. "
-                            "'미사용' 채널은 통신하지 않습니다.", sub=True, size=9))
+        self.psu_mode_hint = label("", sub=True, size=9)
+        self.psu_mode_hint.setWordWrap(True)
+        ppl.addWidget(self.psu_mode_hint)
+        self.psu_mode.currentIndexChanged.connect(self._psu_mode_hint)
+        self._psu_mode_hint()
         wl.addWidget(pp, 1)
         self.sim = QCheckBox("시뮬레이터로 동작 (장비 없이 시험) — 실제 장비 연결 시 해제")
         self.sim.setChecked(cfg.simulate)
@@ -801,8 +830,7 @@ class SettingsDialog(QDialog):
         self.policy.addItems(["A안: Segment 시간 우선", "B안: Step 시간 우선"])
         self.policy.setCurrentIndex(0 if cfg.step_policy == "segment" else 1)
         self.wait_lim = QSpinBox(minimum=1, maximum=1440, value=cfg.wait_limit_min, suffix=" 분")
-        self.pw = QLineEdit(cfg.admin_password)
-        self.pw.setEchoMode(QLineEdit.Password)
+        self.pw = PasswordLineEdit(cfg.admin_password)
         f4.addRow("DC Power 정격 전압", self.v_max)
         f4.addRow("DC Power 정격 전류", self.i_max)
         f4.addRow("챔버 최대 변화율 (경고)", self.rate)
@@ -820,6 +848,14 @@ class SettingsDialog(QDialog):
     def test(self):
         CommTestDialog(self, self.hub, self.cfg).exec()
 
+    def _psu_mode_hint(self):
+        if self.psu_mode.currentData() == "rs232":
+            self.psu_mode_hint.setText("RS-232 단독 모드에서는 CADDR를 보내지 않고 P1만 통신합니다. "
+                                       "P2~P6 설정은 보존되지만 사용하지 않습니다.")
+        else:
+            self.psu_mode_hint.setText("이름·주소·사용은 더블클릭해서 고칩니다. 주소는 각 USP 장비 메뉴의 "
+                                       "RS-485 주소와 같아야 합니다. '미사용' 채널은 통신하지 않습니다.")
+
     def save(self):
         c = self.cfg
         addrs = []
@@ -830,12 +866,13 @@ class SettingsDialog(QDialog):
                 return info(self, "Setup", f"P{i + 1:02d} RS-485 주소가 숫자가 아닙니다.", warn=True)
             if self.tbl.item(i, 3).text() != "미사용":
                 addrs.append(a)
-        if len(addrs) != len(set(addrs)):
+        if self.psu_mode.currentData() == "rs485" and len(addrs) != len(set(addrs)):
             return info(self, "Setup", "사용하는 Power 의 RS-485 주소가 겹칩니다. 멀티드롭에서는 주소가 모두 달라야 합니다.", warn=True)
         c.nex_com, c.nex_address = self.nex_com.text().strip(), self.nex_addr.value()
         c.nex_baud, c.nex_parity = int(self.nex_baud.currentText()), self.nex_par.currentText()
         c.nex_stopbits = int(self.nex_stop.currentText())
         c.psu_com, c.psu_baud = self.psu_com.text().strip(), int(self.psu_baud.currentText())
+        c.psu_mode = self.psu_mode.currentData()
         c.psu_parity = self.psu_par.currentText()
         c.psu_terminator = ["\n", "\r\n", "\r"][self.psu_term.currentIndex()]
         for i, p in enumerate(c.powers):
@@ -870,13 +907,16 @@ class CommTestDialog(QDialog):
         self.resize(940, 600)
         v = QVBoxLayout(self)
         sim = getattr(hub, "bus", None) is None
+        psu_desc = (f"USP RS-232 P1 {cfg.psu_com} ({cfg.psu_baud} bps · CADDR 없음)" if cfg.psu_mode == "rs232" else
+                    f"USP RS-485 ×6 {cfg.psu_com} ({cfg.psu_baud} bps · CADDR)")
         mode = ("시뮬레이터로 실행 중 — 실제 장비와 통신하지 않습니다 (Setup 에서 시뮬레이터 해제 후 다시 시작)" if sim else
-                f"NEX1200 {cfg.nex_com} (주소 {cfg.nex_address}, {cfg.nex_baud} bps)   ·   USP ×6 {cfg.psu_com} ({cfg.psu_baud} bps)")
+                f"NEX1200 {cfg.nex_com} (주소 {cfg.nex_address}, {cfg.nex_baud} bps)   ·   {psu_desc}")
         v.addWidget(label(mode, color=T.YEL if sim else T.SUB))
         row = QHBoxLayout()
         self.target = QComboBox()
         self.target.addItem("NEX1200 챔버", "NEX")
-        for i, p in enumerate(cfg.powers, 1):
+        powers = cfg.powers[:1] if cfg.psu_mode == "rs232" else cfg.powers
+        for i, p in enumerate(powers, 1):
             self.target.addItem(f"P{i:02d} {p.name} (주소 {p.address or i})", f"P{i}")
         self.target.currentIndexChanged.connect(self._hint)
         row.addWidget(label("대상", sub=True))
@@ -919,7 +959,9 @@ class CommTestDialog(QDialog):
                               "(소수 1자리 설정이면 50.0 ℃ = 500).")
         else:
             self.cmd.setPlaceholderText("*IDN?   ·   MEAS:VOLT?   ·   OUTP?   ·   ASWRS?   ·   VOLT 12")
-            self.hint.setText("USP: SCPI 명령 그대로 입력. CADDR 은 자동으로 보냅니다. '?' 가 있는 명령만 응답을 기다립니다.")
+            addr = ("CADDR 없이 직접 보냅니다." if self.cfg.psu_mode == "rs232" else
+                    "CADDR 은 자동으로 보냅니다.")
+            self.hint.setText(f"USP: SCPI 명령 그대로 입력. {addr} '?' 가 있는 명령만 응답을 기다립니다.")
 
     def send(self, cmd):
         if not cmd:

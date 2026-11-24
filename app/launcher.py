@@ -24,12 +24,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtNetwork import QLocalSocket
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-                               QFileDialog, QDialog, QFormLayout, QLineEdit, QInputDialog, QPushButton)
+                               QFileDialog, QDialog, QFormLayout, QLineEdit, QPushButton)
 
 from presentation.styling import resources as R
 from presentation.styling import theme as T
 from infrastructure.system.config import Config
-from presentation.widgets.widgets import Panel, button, label, info, confirm
+from presentation.widgets.widgets import Panel, button, label, info, confirm, password_input
 
 HERE = Path(__file__).resolve().parent
 DC_CTRL = "HyosungChamber.DCPower.ctl"        # app_dcpower.CTRL_NAME 과 같아야 함
@@ -273,7 +273,7 @@ class Launcher(QMainWindow):
 
     # ------------------------------------------------------------------ settings
     def open_paths(self):
-        pw, ok = QInputDialog.getText(self, "환경 설정", "관리자 암호", QLineEdit.Password)
+        pw, ok = password_input(self, "환경 설정", "관리자 암호")
         if not ok:
             return
         if pw != self.cfg.admin_password:

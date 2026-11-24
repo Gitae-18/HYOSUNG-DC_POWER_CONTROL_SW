@@ -75,6 +75,14 @@ _SVG = {
                 "<circle cx='7' cy='18' r='2.3' fill='{c}'/>"),
     "delta": ("<path d='M12 3.5 L21 20 H3z' fill='none' stroke='{c}' stroke-width='1.9' stroke-linejoin='round'/>"),
     "check": "<path d='M5 12.5l4.5 4.5L19 7.5' fill='none' stroke='{c}' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/>",
+    # 암호 표시/숨김
+    "eye": ("<path d='M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z' "
+            "fill='none' stroke='{c}' stroke-width='1.8' stroke-linejoin='round'/>"
+            "<circle cx='12' cy='12' r='2.7' fill='none' stroke='{c}' stroke-width='1.8'/>"),
+    "eye_off": ("<path d='M4.2 7.2C3.1 8.4 2.5 9.5 2.5 9.5S6 15.5 12 15.5c1.5 0 2.9-.4 4.1-1' "
+                "fill='none' stroke='{c}' stroke-width='1.8' stroke-linecap='round'/>"
+                "<path d='M8 4.9A9.8 9.8 0 0 1 12 4c6 0 9.5 6 9.5 6s-.7 1.2-2 2.6M4 3l16 16' "
+                "fill='none' stroke='{c}' stroke-width='1.8' stroke-linecap='round'/>"),
 }
 
 

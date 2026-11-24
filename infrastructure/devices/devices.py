@@ -2,7 +2,7 @@
 
 - Sim*  : 장비 없이 화면·로직을 확인하기 위한 시뮬레이터 (config.simulate=True)
 - 실제 장비 (2026-11-03, 통신 설명서 기준)
-    UspBus / UspPowerSupply : USP 1U·2U DC Power — RS-485 멀티드롭(COM2), SCPI 문자열, 'CADDR n' 으로 장비 선택
+    UspBus / UspPowerSupply : USP DC Power — RS-232 1:1 또는 RS-485 멀티드롭, SCPI 문자열
     Nex1200Modbus           : NEX1200 온습도 컨트롤러 — RS-485(COM1), MODBUS RTU, D-Register
 UI 는 이 파일의 인터페이스(PowerSupply, Chamber)만 사용하므로 실제 드라이버로 교체해도 화면 코드는 바뀌지 않는다.
 """
@@ -30,6 +30,8 @@ class PsuReading:
     a: float
     on: bool
     alarm: str = ""     # 장비 자체 알람 (USP ASWRS? 코드 → 이름), 정상이면 ""
+    cv: float | None = None   # VOLT? 설정 전압; 지원/조회하지 않으면 None
+    cc: float | None = None   # CURR? 설정 전류; 지원/조회하지 않으면 None
 
 
 @dataclass
@@ -45,6 +47,8 @@ class ChamberReading:
     pattern: int = 0
     segment: int = 0
     error: str = ""     # DI 에러 / IO COM / 센서 단선
+    valid_t: bool = True
+    valid_h: bool = True
 
 
 # ============================================================ interfaces
@@ -107,12 +111,12 @@ class SimPowerSupply(PowerSupply):
         t = time.time()
         if not self.on:
             # 출력 OFF: 값이 변하지 않음 (2026-11-02 요청 — 시뮬레이션 변동은 RUN 상태에서만)
-            return PsuReading(0.0, 0.0, False)
+            return PsuReading(0.0, 0.0, False, cv=self.cv, cc=self.cc)
         self._drift = max(-0.03, min(0.03, self._drift + random.uniform(-0.004, 0.004)))   # 느린 랜덤 드리프트
         v = self.cv + 0.05 * math.sin(2 * math.pi * t / self.period_v + self.phase) + self._drift + random.uniform(-0.005, 0.005)
         load = 1 + 0.05 * math.sin(2 * math.pi * t / self.period_i + self.phase) + 0.02 * math.sin(2 * math.pi * t / 7.3)
         i = min(max(v, 0) / self.r * load + random.uniform(-0.003, 0.003), self.cc)
-        return PsuReading(round(v, 3), round(max(0.0, i), 4), True)
+        return PsuReading(round(v, 3), round(max(0.0, i), 4), True, cv=self.cv, cc=self.cc)
 
 
 class SimChamber(Chamber):
@@ -202,7 +206,7 @@ class CommTrace:
             f.write(f"{now:%H:%M:%S.%f}"[:-3] + f" {dev:<7} {direction} {txt}\n")
 
 
-# ============================================================ USP 1U·2U DC Power (SCPI over RS-485 멀티드롭)
+# ============================================================ USP DC Power (SCPI over RS-232 / RS-485)
 USP_ALARMS = {"0": "", "1": "OVP", "2": "OCP", "3": "OPP", "4": "CV→CC", "5": "CC→CV", "6": "SLAVE OUT LINE",
               "7": "CURRCOUNT NOT READY", "8": "CURRCOUNT FAIL", "9": "OVER VOLTAGE", "A": "SHORT CIRCUIT",
               "B": "FAN FAULT", "C": "OVER TEMPERATURE", "D": "NTC FAIL", "E": "PRIMARY FAIL"}
@@ -210,7 +214,7 @@ _NUM = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
 
 class UspBus:
-    """RS-485 한 포트(COM2)에 USP 6대를 멀티드롭으로 연결.
+    """RS-232 1:1 직접 또는 RS-485 멀티드롭 SCPI 연결.
 
     통신설명서 2장: 'CADDR n' 을 먼저 보내 OK 를 받으면 그 장비가 이후 명령을 받는다.
     - 설정 명령(VOLT, CURR, OUTP …)은 응답이 없다 → 보낸 뒤 cmd_gap 만큼 쉰다.
@@ -219,9 +223,11 @@ class UspBus:
     """
 
     def __init__(self, port: str, baud: int = 9600, parity: str = "N", stopbits: int = 1,
-                 timeout: float = 0.3, terminator: str = "\n", cmd_gap_ms: int = 30):
+                 timeout: float = 0.3, terminator: str = "\n", cmd_gap_ms: int = 30,
+                 addressed: bool = True):
         self.port, self.baud, self.parity, self.stopbits = port, baud, parity, stopbits
         self.timeout, self.term, self.gap = timeout, terminator.encode(), cmd_gap_ms / 1000
+        self.addressed = addressed
         self.ser = None
         self.selected: int | None = None
         self.lock = threading.RLock()
@@ -257,6 +263,8 @@ class UspBus:
 
     def select(self, addr: int):
         """CADDR n → OK. 같은 장비를 연속으로 쓰면 다시 보내지 않는다."""
+        if not self.addressed:              # RS-232 1:1 직접 연결은 주소 선택이 없다.
+            return
         if self.selected == addr:
             return
         tag = f"USP{addr}"
@@ -314,20 +322,34 @@ class UspPowerSupply(PowerSupply):
         self.last = PsuReading(0.0, 0.0, False)
         self.on = False
         self.idn = ""
+        self.idn_fields: tuple[str, ...] = ()
+        self.cv: float | None = None
+        self.cc: float | None = None
         self.err = ""
+        self._opened = False
 
     def open(self):
+        if self._opened:
+            return
         self.bus.open()
+        self._opened = True
         UspPowerSupply._refs[id(self.bus)] = UspPowerSupply._refs.get(id(self.bus), 0) + 1
         self.bus.write(self.addr, "SYST:REM")            # 원격 제어 모드
         try:
             self.idn = self.bus.query(self.addr, "*IDN?")
+            self.idn_fields = tuple(x.strip() for x in self.idn.split(","))
         except DeviceError:
             self.idn = ""
+            self.idn_fields = ()
         self.on = self._q_out()
-        self.last = PsuReading(0.0, 0.0, self.on)
+        if not self.bus.addressed:           # 현재 확인된 UNICORN RS-232 응답만 설정값으로 매핑
+            self.cv = self._num(self.bus.query(self.addr, "VOLT?"))
+            self.cc = self._num(self.bus.query(self.addr, "CURR?"))
+        self.last = PsuReading(0.0, 0.0, self.on, cv=self.cv, cc=self.cc)
 
     def close(self):
+        if not self._opened:
+            return
         try:
             self.bus.write(self.addr, "SYST:LOC")        # 장비 앞면 조작 가능하게 (출력은 그대로)
         except Exception:  # noqa
@@ -336,6 +358,7 @@ class UspPowerSupply(PowerSupply):
         UspPowerSupply._refs[k] = UspPowerSupply._refs.get(k, 1) - 1
         if UspPowerSupply._refs[k] <= 0:
             self.bus.close()
+        self._opened = False
 
     def identify(self) -> str:
         return self.idn
@@ -355,6 +378,7 @@ class UspPowerSupply(PowerSupply):
     def set_cv_cc(self, v, a):
         self.bus.write(self.addr, f"VOLT {v:.3f}")
         self.bus.write(self.addr, f"CURR {a:.3f}")
+        self.cv, self.cc = float(v), float(a)
 
     def output(self, on):
         if on:
@@ -386,13 +410,16 @@ class UspPowerSupply(PowerSupply):
                 self.on = self._q_out()
                 code = self.bus.query(self.addr, "ASWRS?").strip().upper()[-1:] or "0"
                 alarm = USP_ALARMS.get(code, f"코드 {code}")
+                if not self.bus.addressed:
+                    self.cv = self._num(self.bus.query(self.addr, "VOLT?"))
+                    self.cc = self._num(self.bus.query(self.addr, "CURR?"))
                 meas = True
             if meas:
                 v = self._num(self.bus.query(self.addr, "MEAS:VOLT?"))
                 a = self._num(self.bus.query(self.addr, "MEAS:CURR?"))
-                self.last = PsuReading(round(v, 3), round(a, 4), self.on, alarm)
+                self.last = PsuReading(round(v, 3), round(a, 4), self.on, alarm, self.cv, self.cc)
             else:
-                self.last = PsuReading(self.last.v, self.last.a, self.on, alarm)
+                self.last = PsuReading(self.last.v, self.last.a, self.on, alarm, self.cv, self.cc)
         except DeviceError as e:
             self.err = str(e)
             raise
@@ -558,8 +585,10 @@ class Nex1200Modbus(Chamber):
             errs.append("IO BD1 접속 불량")
         if hw & 0x80:
             errs.append("IO BD2 접속 불량")
+        sensor_bad = {}
         for name, v in (("온도 센서", adc_t), ("습도 센서", adc_h)):
             bad = [t for b, t in self.ADCS.items() if v & b]
+            sensor_bad[name] = bad
             if bad:
                 errs.append(f"{name} {'/'.join(bad)}")
         if dierr:
@@ -570,7 +599,8 @@ class Nex1200Modbus(Chamber):
             sp_t=self._t(m["tsp_t"]), sp_h=self._h(m["tsp_h"]),          # 화면 '설정' = 목표 설정값(TSP)
             mv_t=m["out_t"] / 10, mv_h=m["out_h"] / 10,
             running=pcss != 0, mode="fix" if m["run_mod"] == 1 else "program",
-            pattern=m["pattern"], segment=m["segment"], error=" · ".join(errs).strip())
+            pattern=m["pattern"], segment=m["segment"], error=" · ".join(errs).strip(),
+            valid_t=not sensor_bad["온도 센서"], valid_h=not sensor_bad["습도 센서"])
 
     def set_sp(self, t, h):
         if h is None:

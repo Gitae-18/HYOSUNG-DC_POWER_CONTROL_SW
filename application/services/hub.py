@@ -119,14 +119,19 @@ class DeviceHub(QObject):
             self.psu = {i: SimPowerSupply(i, fail=i in sim_fail) for i in range(1, 7)}
             self.chamber = SimChamber()
         else:
-            # USP ×6 : 한 RS-485 포트(psu_com)에 멀티드롭, 주소로 구분
+            # USP: RS-232는 P1 한 대 직접, RS-485는 CADDR 주소로 6대 구분
+            addressed = cfg.psu_mode != "rs232"
             self.bus = UspBus(cfg.psu_com, cfg.psu_baud, cfg.psu_parity, cfg.psu_stopbits, cfg.psu_timeout_s,
-                              cfg.psu_terminator, cfg.psu_cmd_gap_ms)
+                              cfg.psu_terminator, cfg.psu_cmd_gap_ms, addressed=addressed)
             self.psu = {i: UspPowerSupply(self.bus, p.address or i, cfg.psu_status_every, cfg.psu_idle_every)
                         for i, p in enumerate(cfg.powers, 1)}
             self.chamber = Nex1200Modbus(cfg.nex_com, cfg.nex_address, cfg.nex_baud, cfg.nex_parity,
                                          cfg.nex_stopbits, cfg.nex_timeout_s, cfg.nex_rate_unit)
-        self.enabled = {i: (cfg.powers[i - 1].enabled if i <= len(cfg.powers) else True) for i in range(1, 7)}
+        self.enabled = {
+            i: (cfg.powers[i - 1].enabled if i <= len(cfg.powers) else True)
+            and (cfg.simulate or cfg.psu_mode != "rs232" or i == 1)
+            for i in range(1, 7)
+        }
         self.ch = {i: Channel(i, cfg.powers[i - 1].name) for i in range(1, 7)}
         for k, (lo, hi) in (cfg.i_limits or {}).items():
             if int(k) in self.ch:
@@ -273,6 +278,10 @@ class DeviceHub(QObject):
                     self.log.write("COMM", f"P{i:02d} 재연결")
                     c.status = "RUN" if r.on else ("READY" if c.assign else "OFF")
                 c.fails, c.v, c.a, c.on = 0, r.v, r.a, r.on
+                if r.cv is not None:
+                    c.cv = r.cv
+                if r.cc is not None:
+                    c.cc = r.cc
                 if c.status == "ERR":
                     c.status = "OFF"
                 # 프로그램 밖(장비 앞면 등)에서 켜진 출력도 저장되도록 수동운전으로 기록 시작 / 꺼지면 종료
@@ -355,7 +364,10 @@ class DeviceHub(QObject):
     def snapshot(self) -> dict:
         cr = self.cr
         return dict(time=datetime.now(), channels=[c.view() for c in self.ch.values()],
-                    chamber=None if cr is None else dict(pv_t=cr.pv_t, pv_h=cr.pv_h, sp_t=cr.sp_t, sp_h=cr.sp_h,
+                    chamber=None if cr is None else dict(pv_t=cr.pv_t if cr.valid_t else None,
+                                                         pv_h=cr.pv_h if cr.valid_h else None,
+                                                         valid_t=cr.valid_t, valid_h=cr.valid_h,
+                                                         sp_t=cr.sp_t, sp_h=cr.sp_h,
                                                          running=cr.running, mode=cr.mode, pattern=cr.pattern,
                                                          segment=cr.segment, error=cr.error),
                     chamber_ok=self.c_fails < 3, data_dir=self.cfg.data_dir,
@@ -375,8 +387,8 @@ class DeviceHub(QObject):
         r.seg_t = r.step_t = r.wait_t = 0.0
         r.step_i, r.waiting, r.steps_done, r.wait_alarmed = 0, False, False, False
         if r.owner:
-            pv_t = self.cr.pv_t if self.cr else None
-            pv_h = self.cr.pv_h if self.cr else None
+            pv_t = self.cr.pv_t if self.cr and self.cr.valid_t else None
+            pv_h = self.cr.pv_h if self.cr and self.cr.valid_h else None
             rt, rh = r.func.rates(pv_t, pv_h)[r.seg_i]
             self.chamber.set_mode("fix")
             self.chamber.set_rate(rt, rh or 0.0)
@@ -397,7 +409,7 @@ class DeviceHub(QObject):
         self.log.write("POWER", f"P{c.ch:02d} Seg{r.seg_i + 1} Step{r.step_i + 1}: {st.volt:.2f} V / {st.curr:.2f} A")
 
     def _reached(self, temp, humi) -> bool:
-        if not self.cr:
+        if not self.cr or not self.cr.valid_t or (humi is not None and not self.cr.valid_h):
             return False
         ok = abs(self.cr.pv_t - temp) <= self.cfg.wait_tol_t
         if humi is not None:
@@ -416,8 +428,10 @@ class DeviceHub(QObject):
             st = seg.steps[r.step_i]
             cr = self.cr
             done = (st.time_s is not None and r.step_t >= st.time_s) or \
-                   (st.temp is not None and cr is not None and abs(cr.pv_t - st.temp) <= self.cfg.wait_tol_t) or \
-                   (st.humi is not None and cr is not None and abs(cr.pv_h - st.humi) <= self.cfg.wait_tol_h)
+                   (st.temp is not None and cr is not None and cr.valid_t and
+                    abs(cr.pv_t - st.temp) <= self.cfg.wait_tol_t) or \
+                   (st.humi is not None and cr is not None and cr.valid_h and
+                    abs(cr.pv_h - st.humi) <= self.cfg.wait_tol_h)
             if done:
                 if r.step_i + 1 < len(seg.steps):
                     r.step_i += 1

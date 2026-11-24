@@ -17,10 +17,48 @@ from PySide6.QtCore import Qt, Signal, QSize, QRectF, QRegularExpression
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QRegularExpressionValidator
 from PySide6.QtWidgets import (QFrame, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QMessageBox,
                                QGridLayout, QSizePolicy, QToolButton, QTableWidget, QTableWidgetItem,
-                               QStyledItemDelegate, QLineEdit)
+                               QStyledItemDelegate, QLineEdit, QInputDialog)
 
 from presentation.styling import theme as T
 from presentation.styling import resources as R
+
+
+def add_password_visibility(edit: QLineEdit) -> QLineEdit:
+    """암호 입력칸 오른쪽에 표시/숨김 토글 아이콘을 붙인다."""
+    edit.setEchoMode(QLineEdit.Password)
+    action = edit.addAction(R.icon("eye", T.SUB, 18), QLineEdit.TrailingPosition)
+    action.setToolTip("암호 보기")
+
+    def toggle():
+        show = edit.echoMode() == QLineEdit.Password
+        edit.setEchoMode(QLineEdit.Normal if show else QLineEdit.Password)
+        action.setIcon(R.icon("eye_off" if show else "eye", T.SUB, 18))
+        action.setToolTip("암호 숨기기" if show else "암호 보기")
+
+    action.triggered.connect(toggle)
+    return edit
+
+
+class PasswordLineEdit(QLineEdit):
+    """눈 아이콘으로 입력값 표시 여부를 바꿀 수 있는 암호 입력칸."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        add_password_visibility(self)
+
+
+def password_input(parent, title: str, prompt: str) -> tuple[str, bool]:
+    """기존 QInputDialog 모양을 유지하면서 암호 보기 기능을 제공한다."""
+    dialog = QInputDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.setLabelText(prompt)
+    dialog.setInputMode(QInputDialog.TextInput)
+    dialog.setTextEchoMode(QLineEdit.Password)
+    edit = dialog.findChild(QLineEdit)
+    if edit is not None:
+        add_password_visibility(edit)
+    accepted = bool(dialog.exec())
+    return dialog.textValue(), accepted
 
 
 class Panel(QFrame):
@@ -199,17 +237,19 @@ def set_state(w: QWidget, prop: str, val):
 class BlackToolbar(QFrame):
     """메인 메뉴 — 검정 줄 + 아이콘·글자 바로가기 (디자인 샘플의 노란 글자 유지).
 
-    items: [(글자, 아이콘 이름, 동작), ...]  · 아이콘 이름은 resources._SVG 참고
+    items: [(글자, 아이콘 이름, 동작[, 단축키]), ...]  · 아이콘 이름은 resources._SVG 참고
     """
 
-    def __init__(self, items: list[tuple[str, str, callable]], parent=None):
+    def __init__(self, items, parent=None):
         super().__init__(parent)
         self.setObjectName("toolbar")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 4, 8, 4)
         lay.setSpacing(4)
         self.buttons = {}
-        for i, (text, icon_name, slot) in enumerate(items):
+        for i, item in enumerate(items):
+            text, icon_name, slot = item[:3]
+            shortcut = item[3] if len(item) > 3 else ""
             if i:
                 s = QFrame()
                 s.setObjectName("vsep")
@@ -217,14 +257,14 @@ class BlackToolbar(QFrame):
                 lay.addWidget(s)
             b = QToolButton()
             b.setObjectName("shortcut")
-            b.setText(text)
+            b.setText(f"{text}  {shortcut}" if shortcut else text)
             b.setIcon(R.icon(icon_name, T.YEL, 28))
             b.setIconSize(QSize(28, 28))
             b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            b.setMinimumWidth(96)
+            b.setMinimumWidth(112 if shortcut else 96)
             b.setFixedHeight(62)
             b.setCursor(Qt.PointingHandCursor)
-            b.setToolTip(text)
+            b.setToolTip(f"{text} ({shortcut})" if shortcut else text)
             b.clicked.connect(slot)
             lay.addWidget(b)
             self.buttons[text] = b

@@ -918,8 +918,10 @@ class FunctionManager(QDialog):
             return
         sel = self.t_seg.currentRow()
         t = 0.0
-        x0 = f.start_temp if f.start_mode == "manual" else (self.hub.cr.pv_t if self.hub.cr else f.start_temp)
-        h0 = f.start_humi if f.start_mode == "manual" else (self.hub.cr.pv_h if self.hub.cr else f.start_humi)
+        x0 = f.start_temp if f.start_mode == "manual" else (
+            self.hub.cr.pv_t if self.hub.cr and self.hub.cr.valid_t else f.start_temp)
+        h0 = f.start_humi if f.start_mode == "manual" else (
+            self.hub.cr.pv_h if self.hub.cr and self.hub.cr.valid_h else f.start_humi)
         xs, ts, hs = [0.0], [x0], [h0]
         vx, vv, va = [], [], []
         for i, s in enumerate(f.segments):

@@ -32,15 +32,16 @@ class Config:
     # --- 통신 (POP-380 통신 탭) — 2026-11-03 통신 설명서 반영
     simulate: bool = True          # 장비 없이 시뮬레이터로 동작 (실제 장비 연결 시 False)
     # NEX1200: RS-485, MODBUS RTU (설명서 2장 기본값 9600 / NONE / 8 / 1 / 주소 1)
-    nex_com: str = "COM1"
+    nex_com: str = "COM18"
     nex_address: int = 1
     nex_baud: int = 9600
     nex_parity: str = "N"
     nex_stopbits: int = 1
     nex_timeout_s: float = 0.5
     nex_rate_unit: str = "eus"     # 변화율 D0103/D0104 단위: "eus"(범위 대비 %/min) | "unit"(℃/min) — 현장 확인 후 확정
-    # USP DC Power ×6: RS-485 멀티드롭 한 포트, SCPI 문자열 (CADDR n 으로 장비 선택)
-    psu_com: str = "COM2"
+    # USP DC Power: "rs232" = 1:1 직접(P1, CADDR 없음), "rs485" = 6대 멀티드롭(CADDR)
+    psu_mode: str = "rs232"
+    psu_com: str = "COM16"
     psu_baud: int = 9600           # TODO: 장비 메뉴의 통신 속도와 맞출 것
     psu_parity: str = "N"
     psu_stopbits: int = 1
@@ -91,7 +92,8 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         if CONFIG_PATH.exists():
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            # Windows PowerShell 등이 UTF-8 BOM을 붙여 저장한 설정 파일도 호환한다.
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
             raw["powers"] = [PowerPort(**{k: v for k, v in p.items() if k in PowerPort.__dataclass_fields__})
                              for p in raw.get("powers", [])] or cls().powers
             for i, p in enumerate(raw["powers"], 1):

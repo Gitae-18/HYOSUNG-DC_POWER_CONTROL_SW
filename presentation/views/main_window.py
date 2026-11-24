@@ -34,6 +34,7 @@ from datetime import datetime
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QStatusBar,
                                QCheckBox, QFrame, QMenu, QWidgetAction)
 
@@ -67,11 +68,11 @@ class MainWindow(QMainWindow):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         # ---------------- A
-        self.toolbar = BlackToolbar([("Test Power", "test_power", self.open_test_power),
-                                     ("Run Function", "run_function", self.open_function),
-                                     ("Result", "result", self.open_result),
-                                     ("Setup", "setup", self.open_settings),
-                                     ("Exit", "exit", self.close)])
+        self.toolbar = BlackToolbar([("Test Power", "test_power", self.open_test_power, "F1"),
+                                     ("Run Function", "run_function", self.open_function, "F2"),
+                                     ("Result", "result", self.open_result, "F3"),
+                                     ("Setup", "setup", self.open_settings, "F4"),
+                                     ("Exit", "exit", self.close, "F5")])
         v.addWidget(self.toolbar)
         body = QWidget()
         bv = QVBoxLayout(body)
@@ -241,6 +242,8 @@ class MainWindow(QMainWindow):
         self.gtools = GraphTools(self.vb_v, on_fit=self.fit, on_reset=self.reset_graph, save_widget=self.plot,
                                  save_name="실시간그래프", hint=False,
                                  on_saved=lambda p: self.statusBar().showMessage(f"그래프 저장: {p}", 8000))
+        self.gtools.btn_reset.setToolTip("그래프 초기화 — 확대·이동을 풀고 처음 보기로 (Ctrl+R)")
+        self.gtools.btn_save.setToolTip("지금 보이는 그래프를 JPEG 이미지로 저장 (Ctrl+S)")
         tb.insertWidget(self.gtools_slot, self.gtools)
         self.update_range_label()
         pi.showAxis("right")
@@ -313,6 +316,25 @@ class MainWindow(QMainWindow):
         self.clock = QTimer(self, interval=1000, timeout=self.tick_clock)
         self.clock.start()
         self.tick_clock()
+        self._setup_shortcuts()
+
+    def _setup_shortcuts(self):
+        """메인 메뉴와 실시간 그래프의 키보드 단축키."""
+        self.shortcuts = {}
+
+        def add(key, slot, auto_repeat=False):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.setAutoRepeat(auto_repeat)
+            shortcut.activated.connect(slot)
+            self.shortcuts[key] = shortcut
+
+        for key, slot in (("F1", self.open_test_power), ("F2", self.open_function),
+                          ("F3", self.open_result), ("F4", self.open_settings), ("F5", self.close),
+                          ("Ctrl+R", self.reset_graph), ("Ctrl+S", self.gtools.save)):
+            add(key, slot)
+        add("+", lambda: self.vb_v.zoom(0.5), auto_repeat=True)
+        add("-", lambda: self.vb_v.zoom(2.0), auto_repeat=True)
 
     # ================================================================ update
     def tick_clock(self):
@@ -328,13 +350,15 @@ class MainWindow(QMainWindow):
                 self.buf[d["ch"]].append((ts, d["v"], d["a"]))
         c = s["chamber"]
         if c:
-            self.cbuf.append((ts, c["pv_t"], c["pv_h"]))
+            if c["valid_t"] and c["valid_h"]:
+                self.cbuf.append((ts, c["pv_t"], c["pv_h"]))
             for k in ("pv_t", "sp_t", "pv_h", "sp_h"):
                 self.vb[k].set(c[k])
-            self.dev_t.set(c["pv_t"] - c["sp_t"], c["running"])
-            self.dev_h.set(c["pv_h"] - c["sp_h"], c["running"])
+            self.dev_t.set(None if c["pv_t"] is None else c["pv_t"] - c["sp_t"], c["running"])
+            self.dev_h.set(None if c["pv_h"] is None else c["pv_h"] - c["sp_h"], c["running"])
             if c["error"]:
-                st, col = f"에러 · {c['error']}", T.RED
+                kind = "센서 이상" if "센서" in c["error"] else "에러"
+                st, col = f"{kind} · {c['error']}", T.RED
             elif not c["running"]:
                 st, col = "정지", T.GRY
             else:

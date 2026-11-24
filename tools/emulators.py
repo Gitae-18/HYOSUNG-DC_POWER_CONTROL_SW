@@ -45,6 +45,7 @@ class UspDevice:
         self.alarm = "0"
         self.ocp_on, self.ocp_a = False, 0.0
         self.remote = False
+        self.idn = f"EMU,USP-1000,SN{addr:04d},V1.0"
         self.log: list[str] = []
 
     def meas(self):
@@ -58,10 +59,10 @@ class UspDevice:
 
 
 class UspBusEmu(_Port):
-    def __init__(self, addrs=(1, 2, 3, 4, 5, 6), term=b"\n"):
+    def __init__(self, addrs=(1, 2, 3, 4, 5, 6), term=b"\n", require_caddr=True):
         super().__init__()
         self.dev = {a: UspDevice(a, 18.0 + a) for a in addrs}
-        self.sel = None
+        self.sel = None if require_caddr else next(iter(self.dev), None)
         self.term = term
         self.buf = bytearray()
         self.n_tx = 0
@@ -97,7 +98,7 @@ class UspBusEmu(_Port):
         d.meas()                          # 장비는 스스로 보호 동작 (OCP 등)
         cmd, _, arg = up.partition(" ")
         if cmd == "*IDN?":
-            self._reply(f"EMU,USP-1000,SN{d.addr:04d},V1.0")
+            self._reply(d.idn)
         elif cmd == "SYST:REM":
             d.remote = True
         elif cmd == "SYST:LOC":
@@ -124,6 +125,8 @@ class UspBusEmu(_Port):
             d.ocp_a = float(arg)
         elif cmd == "VOLT?":
             self._reply(f"{d.v:.3f}")
+        elif cmd == "CURR?":
+            self._reply(f"{d.c:.3f}")
 
 
 # ---------------------------------------------------------------- NEX1200
