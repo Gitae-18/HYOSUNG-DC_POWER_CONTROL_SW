@@ -9,11 +9,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QDateTime
+from serial.tools import list_ports
+from PySide6.QtCore import Qt, QDateTime, QTime
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QTableWidget, QTableWidgetItem,
                                QAbstractItemView, QHeaderView, QDoubleSpinBox, QSpinBox, QRadioButton, QCheckBox,
                                QLineEdit, QDateTimeEdit, QComboBox, QTabWidget, QWidget, QButtonGroup, QFileDialog,
-                               QFormLayout, QListWidget, QPlainTextEdit)
+                               QFormLayout, QListWidget, QPlainTextEdit, QScrollArea, QFrame, QCalendarWidget, QTimeEdit)
 
 from presentation.styling import theme as T
 from infrastructure.persistence.datalog import ResultQuery
@@ -22,6 +23,16 @@ from presentation.widgets.widgets import (Panel, PasswordLineEdit, button, label
                                           set_state, check_item, checked_rows, setup_check_column, TimeEdit,
                                           password_input)
 from presentation.graphs.graphs import new_plot, GraphTools
+
+
+def _result_csv_name(mode, start, end, interval, channels, chamber, items, run_count=0):
+    """마지막 조회에 실제 적용한 조건으로 CSV 기본 파일명을 만든다."""
+    targets = [*(f"P{ch:02d}" for ch in sorted(set(channels))), *(("챔버",) if chamber else ())]
+    item_names = [name.replace("/", "-") for name in items]
+    parts = ["결과조회", "기간" if mode == "period" else f"이력{run_count}건",
+             start.strftime("%Y%m%d-%H%M%S"), end.strftime("%Y%m%d-%H%M%S"),
+             interval, "-".join(targets), "-".join(item_names)]
+    return "_".join(part for part in parts if part) + ".csv"
 
 
 def _table(headers, rows=0, stretch_last=True, select_rows=True, multi=False) -> QTableWidget:
@@ -82,7 +93,7 @@ class TestPowerDialog(QDialog):
         super().__init__(parent)
         self.hub, self.cfg = hub, cfg
         self.setWindowTitle("Power Test")
-        self.resize(940, 640)
+        self.resize(1100, 720)
         v = QVBoxLayout(self)
         h = QHBoxLayout()
         h.addStretch(1)
@@ -92,7 +103,8 @@ class TestPowerDialog(QDialog):
         v.addLayout(h)
         p = Panel("Power 목록  —  체크한 채널에 적용 · 행을 클릭해도 체크 전환 · 머리글 [선택] = 전체 선택/해제")
         pl = p.body_layout()
-        self.tbl = _table(["No", "선택", "Name", "RS-485 주소", "상태", "CV (V)", "CC (A)", "전류 기준 (A)"], 6,
+        self.tbl = _table(["No", "선택", "Name", "RS-485 주소", "상태", "CV (V)", "CC (A)",
+                           "전류 기준 (A)", "전압 기준 (V)"], 6,
                           stretch_last=True)
         self.tbl.setSelectionMode(QAbstractItemView.NoSelection)
         self.tbl.setFocusPolicy(Qt.NoFocus)
@@ -125,8 +137,9 @@ class TestPowerDialog(QDialog):
         self.sp_a = QDoubleSpinBox(decimals=2, maximum=cfg.psu_i_max, singleStep=0.1, suffix=" A")
         self.sp_v.setFixedWidth(125)
         self.sp_a.setFixedWidth(125)
-        self.sp_v.setValue(14.0)
-        self.sp_a.setValue(min(61.0, cfg.psu_i_max))
+        last_v, last_a = cfg.test_power_cv_cc
+        self.sp_v.setValue(last_v)
+        self.sp_a.setValue(last_a)
         f.addWidget(self.sp_v)
         f.addWidget(lbl_cc)
         f.addWidget(self.sp_a)
@@ -138,16 +151,26 @@ class TestPowerDialog(QDialog):
         ol.setColumnStretch(1, 1)
         v.addWidget(op)
         # 전류 기준 Min/Max (2026-11-13)
-        lp = Panel("전류 기준 Min / Max  —  출력 중 전류가 한 번이라도 벗어나면 메인 화면 카드에 알람 ([알람 전체 해제] 전까지 유지)")
+        lp = Panel("전류 기준 Min / Max")
         ll = lp.body_layout("g", 8, 8)
         self.lim = LimitInput(cfg, show_hint=False)
         self.btn_set_limits = button("기준 적용", primary=True, min_w=140, h=34, slot=self.set_limits)
         self.btn_set_limits.setFixedWidth(140)
         ll.addWidget(self.lim, 0, 0)
-        ll.addWidget(label("체크 해제 = 그 기준 사용 안 함", sub=True, size=9), 0, 1)
+        ll.addWidget(label("출력 중 이탈 시 알람 · 체크 해제 = 사용 안 함", sub=True, size=9), 0, 1)
         ll.addWidget(self.btn_set_limits, 0, 2)
         ll.setColumnStretch(1, 1)
         v.addWidget(lp)
+        vp = Panel("전압 기준 Min / Max")
+        vl = vp.body_layout("g", 8, 8)
+        self.vlim = LimitInput(cfg, show_hint=False, kind="voltage")
+        self.btn_set_vlimits = button("기준 적용", primary=True, min_w=140, h=34, slot=self.set_vlimits)
+        self.btn_set_vlimits.setFixedWidth(140)
+        vl.addWidget(self.vlim, 0, 0)
+        vl.addWidget(label("출력 중 이탈 시 알람 · 체크 해제 = 사용 안 함", sub=True, size=9), 0, 1)
+        vl.addWidget(self.btn_set_vlimits, 0, 2)
+        vl.setColumnStretch(1, 1)
+        v.addWidget(vp)
         h2 = QHBoxLayout()
         h2.addStretch(1)
         h2.addWidget(button("Close", min_w=110, slot=self.accept))
@@ -173,8 +196,10 @@ class TestPowerDialog(QDialog):
         chs = self.chs()
         self.lbl_sel.setText("선택: " + (", ".join(f"P{c:02d}" for c in chs) if chs else "없음"))
         if chs and getattr(self, "_lim_from", None) != chs[0]:
-            d = self.hub.snapshot()["channels"][chs[0] - 1]
-            self.lim.set(d.get("i_min"), d.get("i_max"))       # 첫 채널의 현재 기준을 입력칸에 보여줌
+            ilo, ihi = self.cfg.test_i_limits.get(str(chs[0]), [None, None])
+            vlo, vhi = self.cfg.test_v_limits.get(str(chs[0]), [None, None])
+            self.lim.set(ilo, ihi)
+            self.vlim.set(vlo, vhi)
             self._lim_from = chs[0]
 
     def _info(self, msg):
@@ -183,16 +208,23 @@ class TestPowerDialog(QDialog):
     def refresh(self, s):
         fmt = lambda x: "—" if x is None else f"{x:.2f}"
         for r, d in enumerate(s["channels"]):
-            busy = bool(d["func"]) and d["status"] in ("RUN", "WAIT")
+            busy = bool(d.get("function_running"))
             port = "시뮬레이터" if self.cfg.simulate else f"{self.cfg.powers[r].address or r + 1}  ({self.cfg.psu_com})"
-            lim = "미설정" if d.get("i_min") is None and d.get("i_max") is None else f"{fmt(d.get('i_min'))} ~ {fmt(d.get('i_max'))}"
-            if d.get("i_alarm"):
+            ilo, ihi = self.cfg.test_i_limits.get(str(d["ch"]), [None, None])
+            vlo, vhi = self.cfg.test_v_limits.get(str(d["ch"]), [None, None])
+            lim = "미설정" if ilo is None and ihi is None else f"{fmt(ilo)} ~ {fmt(ihi)}"
+            vlim = "미설정" if vlo is None and vhi is None else f"{fmt(vlo)} ~ {fmt(vhi)}"
+            if d.get("i_alarm") and d.get("on") and not d.get("function_running"):
                 lim += "  ⚠"
+            if d.get("v_alarm") and d.get("on") and not d.get("function_running"):
+                vlim += "  ⚠"
             vals = {0: d["ch"], 2: d["name"], 3: port, 4: T.STATUS_TEXT.get(d["status"], d["status"]),
-                    5: f"{d['cv']:.2f}", 6: f"{d['cc']:.2f}", 7: lim}
+                    5: f"{d['cv']:.2f}", 6: f"{d['cc']:.2f}", 7: lim, 8: vlim}
             self.tbl.blockSignals(True)
             for c, val in vals.items():
-                col = T.STATUS.get(d["status"]) if c == 4 else (T.RED if c == 7 and d.get("i_alarm") else (T.DIM if busy else T.TXT))
+                col = T.STATUS.get(d["status"]) if c == 4 else (
+                    T.RED if (c == 7 and "⚠" in lim) or (c == 8 and "⚠" in vlim) else
+                    (T.DIM if busy else T.TXT))
                 state = (str(val), col)
                 if self._last.get((r, c)) == state:
                     continue                      # 바뀐 칸만 고친다
@@ -229,7 +261,15 @@ class TestPowerDialog(QDialog):
         lim = self.lim.values()
         if lim is None:
             return
-        self.hub.call(self.hub.set_current_limits, chs, *lim)
+        self.hub.call(self.hub.set_current_limits, chs, *lim, scope="test")
+
+    def set_vlimits(self):
+        chs = self.chs()
+        if not chs:
+            return info(self, "전압 기준", "채널을 체크하세요.")
+        lim = self.vlim.values()
+        if lim is not None:
+            self.hub.call(self.hub.set_voltage_limits, chs, *lim, scope="test")
 
     def power(self, on):
         chs = self.chs()
@@ -255,14 +295,17 @@ class TestPowerDialog(QDialog):
 class LimitInput(QWidget):
     """전류 기준 Min / Max 입력 (각각 체크해야 사용). Test Power · Run Function 공용 (2026-11-13)."""
 
-    def __init__(self, cfg, parent=None, show_hint=True):
+    def __init__(self, cfg, parent=None, show_hint=True, kind="current"):
         super().__init__(parent)
+        self.kind = kind
+        unit = "V" if kind == "voltage" else "A"
+        maximum = cfg.psu_v_max if kind == "voltage" else cfg.psu_i_max
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(6)
         self.cb_min, self.cb_max = QCheckBox("Min"), QCheckBox("Max")
-        self.sp_min = QDoubleSpinBox(decimals=2, maximum=cfg.psu_i_max, singleStep=0.1, suffix=" A")
-        self.sp_max = QDoubleSpinBox(decimals=2, maximum=cfg.psu_i_max, singleStep=0.1, suffix=" A")
+        self.sp_min = QDoubleSpinBox(decimals=2, maximum=maximum, singleStep=0.1, suffix=f" {unit}")
+        self.sp_max = QDoubleSpinBox(decimals=2, maximum=maximum, singleStep=0.1, suffix=f" {unit}")
         for cb, sp in ((self.cb_min, self.sp_min), (self.cb_max, self.sp_max)):
             cb.toggled.connect(sp.setEnabled)
             sp.setEnabled(False)
@@ -286,7 +329,9 @@ class LimitInput(QWidget):
         lo = self.sp_min.value() if self.cb_min.isChecked() else None
         hi = self.sp_max.value() if self.cb_max.isChecked() else None
         if lo is not None and hi is not None and lo >= hi:
-            info(self, "전류 기준", f"Min({lo:.2f} A)은 Max({hi:.2f} A)보다 작아야 합니다.", warn=True)
+            name = "전압 기준" if self.kind == "voltage" else "전류 기준"
+            unit = "V" if self.kind == "voltage" else "A"
+            info(self, name, f"Min({lo:.2f} {unit})은 Max({hi:.2f} {unit})보다 작아야 합니다.", warn=True)
             return None
         return lo, hi
 
@@ -424,6 +469,51 @@ class ChamberDialog(QDialog):
 
 
 # ====================================================================== POP-320
+class DateRangeDialog(QDialog):
+    """From/To 날짜와 시간을 한 화면에서 함께 선택한다."""
+
+    def __init__(self, parent, start: QDateTime, end: QDateTime):
+        super().__init__(parent)
+        self.setWindowTitle("조회 기간 선택 · From / To")
+        available = self.screen().availableGeometry()
+        self.resize(min(880, available.width() - 24), min(520, available.height() - 24))
+        self.range = None
+        outer = QVBoxLayout(self)
+        calendars = QHBoxLayout()
+        self.from_calendar, self.to_calendar = QCalendarWidget(), QCalendarWidget()
+        self.from_time, self.to_time = QTimeEdit(), QTimeEdit()
+        for title, calendar, time_edit, initial in (
+            ("From · 시작", self.from_calendar, self.from_time, start),
+            ("To · 종료", self.to_calendar, self.to_time, end),
+        ):
+            column = QVBoxLayout()
+            column.addWidget(label(title, bold=True, size=11))
+            calendar.setSelectedDate(initial.date())
+            calendar.setGridVisible(True)
+            calendar.setMinimumWidth(min(380, max(300, (available.width() - 90) // 2)))
+            calendar.setMinimumHeight(300)
+            column.addWidget(calendar, 1)
+            time_edit.setDisplayFormat("HH:mm")
+            time_edit.setTime(QTime(initial.time().hour(), initial.time().minute()))
+            column.addWidget(label("시간", sub=True, size=9))
+            column.addWidget(time_edit)
+            calendars.addLayout(column, 1)
+        outer.addLayout(calendars, 1)
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        actions.addWidget(button("취소", slot=self.reject))
+        actions.addWidget(button("기간 적용", primary=True, slot=self.apply))
+        outer.addLayout(actions)
+
+    def apply(self):
+        start = QDateTime(self.from_calendar.selectedDate(), self.from_time.time()).toPython()
+        end = QDateTime(self.to_calendar.selectedDate(), self.to_time.time()).toPython()
+        if end <= start:
+            return info(self, "조회 기간", "To는 From보다 뒤여야 합니다.", warn=True)
+        self.range = (start, end)
+        self.accept()
+
+
 class ResultDialog(QDialog):
     PAGE = 100
 
@@ -432,8 +522,10 @@ class ResultDialog(QDialog):
         self.hub, self.cfg = hub, cfg
         self.q = ResultQuery(hub.data.root, hub.data)
         self.cols, self.rows, self.page = [], [], 0
+        self._export_name = None
         self.setWindowTitle("Result · 운영결과 조회")
-        self.resize(1500, 900)
+        available = self.screen().availableGeometry()
+        self.resize(min(1500, available.width() - 32), min(900, available.height() - 32))
         h = QHBoxLayout(self)
         # ---------------- 조건
         left = Panel("조회 조건")
@@ -445,10 +537,13 @@ class ResultDialog(QDialog):
         now = QDateTime.currentDateTime()
         self.t0 = QDateTimeEdit(now.addSecs(-3600), calendarPopup=True, displayFormat="yyyy-MM-dd HH:mm")
         self.t1 = QDateTimeEdit(now, calendarPopup=True, displayFormat="yyyy-MM-dd HH:mm")
-        f1.addWidget(label("조회 기간", sub=True))
+        for edit in (self.t0, self.t1):
+            edit.calendarWidget().setMinimumSize(380, 320)
+        f1.addWidget(label("From · 시작", sub=True))
         f1.addWidget(self.t0)
-        f1.addWidget(label("~", sub=True, align=Qt.AlignCenter))
+        f1.addWidget(label("To · 종료", sub=True))
         f1.addWidget(self.t1)
+        f1.addWidget(button("달력에서 From / To 함께 선택", h=36, slot=self.open_date_range))
         qb = QHBoxLayout()
         for txt, fn in [("오늘", self.q_today), ("어제", self.q_yesterday), ("최근 7일", self.q_week)]:
             qb.addWidget(button(txt, chip=True, slot=fn))
@@ -501,7 +596,7 @@ class ResultDialog(QDialog):
         self.cb_chamber.setChecked(True)
         tg.addWidget(self.cb_chamber, 2, 0)
         ll.addLayout(tg)
-        ll.addWidget(label("데이터 항목", sub=True))
+        ll.addWidget(label("현재 입력 데이터", sub=True))
         ig = QGridLayout()
         self.cb_item = {}
         for n, (k, on) in enumerate([("전압", True), ("전류", True), ("온도", True), ("습도", True), ("STEP/CYCLE", False), ("상태", False)]):
@@ -510,6 +605,16 @@ class ResultDialog(QDialog):
             self.cb_item[k] = cb
             ig.addWidget(cb, n // 2, n % 2)
         ll.addLayout(ig)
+        ll.addWidget(label("설정 데이터", sub=True))
+        sg = QGridLayout()
+        self.cb_set_item = {}
+        for n, name in enumerate(("설정 전압", "설정 전류", "설정 온도", "설정 습도")):
+            cb = QCheckBox(name)
+            cb.setProperty("monitorSet", True)
+            cb.setChecked(True)
+            self.cb_set_item[name] = cb
+            sg.addWidget(cb, n // 2, n % 2)
+        ll.addLayout(sg)
         ll.addWidget(button("조회", primary=True, h=36, slot=self.run_query))
         ll.addWidget(button("조건 초기화", chip=True, slot=self.reset))
         left.setFixedWidth(430)
@@ -519,17 +624,34 @@ class ResultDialog(QDialog):
         pg_panel = Panel("추이 그래프")
         gl = pg_panel.body_layout()
         self.plot = new_plot(date_axis=True)
-        self.plot.addLegend(offset=(10, 10))
         gt = QHBoxLayout()
         self.gtools = GraphTools(self.plot.getViewBox(), save_widget=self.plot, save_name="결과조회그래프")
         gt.addWidget(self.gtools)
+        self.legend_visible = True
+        self.btn_legend = button("범례 숨기기", chip=True, slot=self.toggle_legend)
+        gt.addWidget(self.btn_legend)
         gt.addStretch(1)
         gl.addLayout(gt)
+        self.legend_scroll = QScrollArea()
+        self.legend_scroll.setFrameShape(QFrame.NoFrame)
+        self.legend_scroll.setWidgetResizable(False)
+        self.legend_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.legend_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.legend_scroll.setFixedHeight(38)
+        self.legend_scroll.setStyleSheet(f"background:{T.PNL};")
+        self.legend_content = QWidget()
+        self.legend_layout = QHBoxLayout(self.legend_content)
+        self.legend_layout.setContentsMargins(2, 2, 2, 2)
+        self.legend_layout.setSpacing(8)
+        self.legend_scroll.setWidget(self.legend_content)
+        self.legend_scroll.hide()
+        gl.addWidget(self.legend_scroll)
         gl.addWidget(self.plot, 1)
         right.addWidget(pg_panel, 5)
         pt = Panel("조회 결과")
         tl = pt.body_layout()
-        self.tbl = _table([], stretch_last=True)
+        self.tbl = _table([], stretch_last=False)
+        self.tbl.horizontalHeader().setStretchLastSection(False)
         tl.addWidget(self.tbl, 1)
         pr = QHBoxLayout()
         self.lbl_page = label("", sub=True)
@@ -557,6 +679,11 @@ class ResultDialog(QDialog):
     def _set(self, a: datetime, b: datetime):
         self.t0.setDateTime(QDateTime(a))
         self.t1.setDateTime(QDateTime(b))
+
+    def open_date_range(self):
+        picker = DateRangeDialog(self, self.t0.dateTime(), self.t1.dateTime())
+        if picker.exec():
+            self._set(*picker.range)
 
     def q_today(self):
         n = datetime.now()
@@ -594,8 +721,13 @@ class ResultDialog(QDialog):
     # ---- query
     def run_query(self):
         interval = self.ig.checkedButton().property("sec")
-        items = [k for k, cb in self.cb_item.items() if cb.isChecked()]
-        if self.mode_tabs.currentIndex() == 0:
+        interval_label = self.ig.checkedButton().text()
+        items = [k for k, cb in (*self.cb_item.items(), *self.cb_set_item.items()) if cb.isChecked()]
+        if not items:
+            return info(self, "조회", "표시할 데이터 항목을 하나 이상 체크하세요.")
+        mode = "period" if self.mode_tabs.currentIndex() == 0 else "runs"
+        run_count = 0
+        if mode == "period":
             t0, t1 = self.t0.dateTime().toPython(), self.t1.dateTime().toPython()
             if t1 <= t0:
                 return info(self, "조회", "종료 시각은 시작 시각보다 뒤여야 합니다.", warn=True)
@@ -609,35 +741,80 @@ class ResultDialog(QDialog):
             if not sel:
                 return info(self, "조회", "실행 이력을 체크하세요.")
             runs = [self._runs[i] for i in sel]
+            run_count = len(runs)
+            chs = sorted({r["ch"] for r in runs})
             t0 = min(datetime.strptime(r["start"], "%Y-%m-%d %H:%M:%S") for r in runs)
             # 아직 실행 중인 이력은 지금 시각까지
             t1 = max(datetime.strptime(r["end"], "%Y-%m-%d %H:%M:%S") if r["end"] else datetime.now() for r in runs)
-            cols, rows = self.q.query(t0, t1, interval, [r["ch"] for r in runs], self.cb_chamber.isChecked(), items, runs=runs)
+            cols, rows = self.q.query(t0, t1, interval, chs, self.cb_chamber.isChecked(), items, runs=runs)
         self.cols, self.rows = cols, rows
-        if not rows:
+        if not rows or not self.q.has_selected_values:
+            self.cols, self.rows = [], []
+            self._export_name = None
             self.tbl.setRowCount(0)
+            self.tbl.setColumnCount(0)
             self.plot.clear()
-            self.lbl_page.setText("조회 결과가 없습니다.")
-            return
+            self._update_legend([])
+            self.lbl_page.setText("표시할 데이터가 없습니다. 조회 기간을 변경해 다시 조회하세요.")
+            return info(self, "조회 결과 없음", "선택한 대상과 기간에 표시할 측정값 또는 설정값이 없습니다.\n"
+                                         "조회 기간을 변경한 뒤 다시 조회하세요.")
+        self._export_name = _result_csv_name(mode, t0, t1, interval_label, chs,
+                                              self.cb_chamber.isChecked(), items, run_count)
         self.draw()
         self.goto(0)
+        self._fit_results_width()
 
     def draw(self):
-        """메인 화면과 같은 규칙: Power 번호별 색, 전압 실선 / 전류 파선, 온도 빨강 · 습도 회백색."""
+        """현재값과 설정값을 구분해 그린다. 범례는 그래프 위 별도 줄에 둔다."""
         self.plot.clear()
         xs = [r[0].timestamp() for r in self.rows]
+        legend = []
         for ci, c in enumerate(self.cols[1:], 1):
             ys = [r[ci] for r in self.rows]
             if not any(isinstance(y, (int, float)) for y in ys):
                 continue
             if c.startswith("P"):
                 col = T.CH_COLORS.get(int(c[1]), T.TXT)
-                style = Qt.DashLine if c.endswith(" A") else Qt.SolidLine
+                style = (Qt.DotLine if c.endswith(" A") else Qt.DashDotLine) if "설정" in c else (
+                    Qt.DashLine if c.endswith(" A") else Qt.SolidLine)
             else:
-                col, style = (T.TEMP_COLOR, Qt.SolidLine) if c.startswith("온도") else (T.HUMI_COLOR, Qt.DotLine)
+                temp = "온도" in c
+                col = T.TEMP_COLOR if temp else T.HUMI_COLOR
+                style = (Qt.DashDotLine if temp else Qt.DotLine) if "설정" in c else (
+                    Qt.SolidLine if temp else Qt.DashLine)
             pts = [(x, y) for x, y in zip(xs, ys) if isinstance(y, (int, float))]
-            self.plot.plot([p[0] for p in pts], [p[1] for p in pts], name=c, pen=pg.mkPen(col, width=1.8, style=style))
+            self.plot.plot([p[0] for p in pts], [p[1] for p in pts], pen=pg.mkPen(col, width=1.8, style=style))
+            legend.append((c, col, style))
+        self._update_legend(legend)
         self.gtools.fit()
+
+    def toggle_legend(self):
+        self.legend_visible = not self.legend_visible
+        self.btn_legend.setText("범례 숨기기" if self.legend_visible else "범례 표시")
+        self.legend_scroll.setVisible(self.legend_visible and bool(self.legend_layout.count()))
+
+    def _update_legend(self, entries):
+        # QScrollArea의 기존 content에 항목만 갈아 끼우면 재조회 시 content가 4×4로
+        # 축소되고 새 QLabel의 크기가 0으로 남는다. content 자체를 교체해 크기를 다시 잡는다.
+        content = QWidget()
+        layout = QHBoxLayout(content)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(8)
+        line_style = {Qt.SolidLine: "solid", Qt.DashLine: "dashed", Qt.DotLine: "dotted",
+                      Qt.DashDotLine: "dashed"}
+        for name, col, style in entries:
+            entry = QLabel(name)
+            entry.setToolTip(name)
+            entry.setStyleSheet(f"color:{T.TXT}; border-bottom:2px {line_style[style]} {col}; padding:2px 5px;")
+            layout.addWidget(entry)
+        content.adjustSize()
+        old = self.legend_scroll.takeWidget()
+        self.legend_scroll.setWidget(content)
+        if old:
+            old.deleteLater()
+        self.legend_content = content
+        self.legend_layout = layout
+        self.legend_scroll.setVisible(self.legend_visible and bool(entries))
 
     def goto(self, p):
         n = max(1, (len(self.rows) + self.PAGE - 1) // self.PAGE)
@@ -655,11 +832,25 @@ class ResultDialog(QDialog):
                 self.tbl.setItem(i, c, _item(v))
         self.lbl_page.setText(f"총 {len(self.rows):,}행 · {self.page + 1} / {n} 페이지")
 
+    def _fit_results_width(self):
+        """조회 열이 많으면 화면 안에서 창을 넓히고 나머지는 표의 가로 스크롤로 보여준다."""
+        for ci, name in enumerate(self.cols):
+            self.tbl.setColumnWidth(ci, 155 if ci == 0 else 128 if name.startswith("설정 ") else 110)
+        screen = self.screen()
+        if not screen:
+            return
+        available = screen.availableGeometry()
+        table_width = sum(self.tbl.columnWidth(i) for i in range(self.tbl.columnCount()))
+        desired = 430 + table_width + 60  # 조건 패널, 패널 여백과 표 스크롤바
+        target = min(desired, available.width() - 32)
+        if target > self.width():
+            self.resize(target, self.height())
+            self.move(max(available.left() + 16, min(self.x(), available.right() - target - 16)), self.y())
+
     def export(self):
         if not self.rows:
             return info(self, "CSV 내보내기", "먼저 조회하세요.")
-        iv = self.ig.checkedButton().text()
-        name = f"결과조회_{self.rows[0][0]:%Y%m%d-%H%M}_{self.rows[-1][0]:%Y%m%d-%H%M}_{iv}.csv"
+        name = self._export_name
         path, _ = QFileDialog.getSaveFileName(self, "CSV 내보내기", name, "CSV (*.csv)")
         if path:
             self.q.export_csv(path, self.cols, self.rows)
@@ -737,7 +928,7 @@ class SettingsDialog(QDialog):
         wl = QVBoxLayout(w)
         pn = Panel("NEX1200 온습도 컨트롤러  —  RS-485 · MODBUS RTU")
         pl = pn.body_layout("h")
-        self.nex_com = QLineEdit(cfg.nex_com)
+        self.nex_com = QComboBox()
         self.nex_addr = QSpinBox(minimum=0, maximum=255, value=cfg.nex_address)
         self.nex_baud = QComboBox()
         self.nex_baud.addItems(["9600", "19200", "38400"])
@@ -761,7 +952,7 @@ class SettingsDialog(QDialog):
         self.psu_mode.addItem("RS-232 단독 (P1 · CADDR 없음)", "rs232")
         self.psu_mode.addItem("RS-485 멀티드롭 (P1~P6 · CADDR)", "rs485")
         self.psu_mode.setCurrentIndex(max(0, self.psu_mode.findData(cfg.psu_mode)))
-        self.psu_com = QLineEdit(cfg.psu_com)
+        self.psu_com = QComboBox()
         self.psu_baud = QComboBox()
         self.psu_baud.addItems(["9600", "19200", "38400", "57600", "115200"])
         self.psu_baud.setCurrentText(str(cfg.psu_baud))
@@ -777,6 +968,10 @@ class SettingsDialog(QDialog):
             row.addWidget(wd)
         row.addStretch(1)
         ppl.addLayout(row)
+        refresh_row = QHBoxLayout()
+        refresh_row.addStretch(1)
+        refresh_row.addWidget(button("COM 포트 새로고침", primary=True, slot=self.refresh_com_ports))
+        ppl.addLayout(refresh_row)
         self.tbl = _table(["No", "이름", "RS-485 주소", "사용"], 6)
         self.tbl.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked)
         for i, p in enumerate(cfg.powers):
@@ -792,6 +987,7 @@ class SettingsDialog(QDialog):
         self.psu_mode.currentIndexChanged.connect(self._psu_mode_hint)
         self._psu_mode_hint()
         wl.addWidget(pp, 1)
+        self.refresh_com_ports(initial=True)
         self.sim = QCheckBox("시뮬레이터로 동작 (장비 없이 시험) — 실제 장비 연결 시 해제")
         self.sim.setChecked(cfg.simulate)
         wl.addWidget(self.sim)
@@ -845,6 +1041,25 @@ class SettingsDialog(QDialog):
         h.addWidget(button("취소", min_w=100, slot=self.reject))
         v.addLayout(h)
 
+    def refresh_com_ports(self, initial=False):
+        selected = (self.cfg.nex_com, self.cfg.psu_com) if initial else (
+            self.nex_com.currentData(), self.psu_com.currentData())
+        try:
+            ports = sorted(list_ports.comports(), key=lambda p: p.device.lower())
+        except Exception as exc:
+            info(self, "COM 포트", f"COM 포트 목록을 읽지 못했습니다: {exc}", warn=True)
+            return
+        for combo, saved in zip((self.nex_com, self.psu_com), selected):
+            combo.clear()
+            for port in ports:
+                combo.addItem(port.device, port.device)
+                combo.setItemData(combo.count() - 1, port.description, Qt.ToolTipRole)
+            if saved and combo.findData(saved) < 0:
+                combo.addItem(f"{saved} (현재 연결되지 않음)", saved)
+            if not combo.count():
+                combo.addItem("검색된 COM 포트 없음", "")
+            combo.setCurrentIndex(max(0, combo.findData(saved)))
+
     def test(self):
         CommTestDialog(self, self.hub, self.cfg).exec()
 
@@ -858,6 +1073,8 @@ class SettingsDialog(QDialog):
 
     def save(self):
         c = self.cfg
+        if not self.sim.isChecked() and (not self.nex_com.currentData() or not self.psu_com.currentData()):
+            return info(self, "Setup", "NEX1200과 DC Power의 COM 포트를 선택하세요.", warn=True)
         addrs = []
         for i in range(len(c.powers)):
             try:
@@ -868,10 +1085,10 @@ class SettingsDialog(QDialog):
                 addrs.append(a)
         if self.psu_mode.currentData() == "rs485" and len(addrs) != len(set(addrs)):
             return info(self, "Setup", "사용하는 Power 의 RS-485 주소가 겹칩니다. 멀티드롭에서는 주소가 모두 달라야 합니다.", warn=True)
-        c.nex_com, c.nex_address = self.nex_com.text().strip(), self.nex_addr.value()
+        c.nex_com, c.nex_address = self.nex_com.currentData(), self.nex_addr.value()
         c.nex_baud, c.nex_parity = int(self.nex_baud.currentText()), self.nex_par.currentText()
         c.nex_stopbits = int(self.nex_stop.currentText())
-        c.psu_com, c.psu_baud = self.psu_com.text().strip(), int(self.psu_baud.currentText())
+        c.psu_com, c.psu_baud = self.psu_com.currentData(), int(self.psu_baud.currentText())
         c.psu_mode = self.psu_mode.currentData()
         c.psu_parity = self.psu_par.currentText()
         c.psu_terminator = ["\n", "\r\n", "\r"][self.psu_term.currentIndex()]

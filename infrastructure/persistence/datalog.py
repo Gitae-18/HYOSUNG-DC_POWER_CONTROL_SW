@@ -477,51 +477,86 @@ class ResultQuery:
     def query(self, t0: datetime, t1: datetime, interval_s: int, channels: list[int], chamber: bool,
               items: list[str], runs: list[dict] | None = None, mode: str = "last"):
         """(columns, rows) — rows 첫 열은 datetime. interval_s 구간마다 대표값 1개 (last = 마지막 값, mean = 평균)."""
+        self.has_selected_values = False
         self._flush_active()
         agg = (lambda c: f"arg_max({c}, ts)") if mode == "last" else (lambda c: f"avg({c})")
         txt = lambda c: f"arg_max({c}, ts)"
         step_cycle = "step || ' / ' || cycle"
         series: dict[str, dict] = {}
         want_v, want_a = "전압" in items, "전류" in items
-        want_step, want_st = "STEP/CYCLE" in items, "상태" in items
+        want_sv, want_sa = "설정 전압" in items, "설정 전류" in items
+        want_t, want_h = "온도" in items, "습도" in items
+        want_set_t, want_set_h = "설정 온도" in items, "설정 습도" in items
+        want_step, want_status = "STEP/CYCLE" in items, "상태" in items
         for path in self._days(t0, t1):
             try:
                 con = self._connect(path)
             except Exception:  # noqa
                 continue
             try:
-                if channels and (want_v or want_a or want_step or want_st):
-                    sql = (f"SELECT time_bucket(to_seconds(?), ts) AS b, ch, {agg('volt')}, {agg('curr')}, {txt('status')}, "
-                           f"{txt(step_cycle)} "
+                if channels and (want_v or want_a or want_sv or want_sa or want_step or want_status):
+                    sql = (f"SELECT time_bucket(to_seconds(?), ts) AS b, ch, {agg('volt')}, {agg('curr')}, "
+                           f"{txt('set_v')}, {txt('set_a')}, {txt('status')}, {txt(step_cycle)} "
                            f"FROM power_sample WHERE ts BETWEEN ? AND ? AND ch IN ({','.join('?' * len(channels))})")
                     args = [int(interval_s), t0, t1, *channels]
                     if runs is not None:
                         sql += f" AND run_id IN ({','.join('?' * len(runs))})"
                         args += [r["id"] for r in runs]
-                    for b, ch, v, a, st, sc in con.execute(sql + " GROUP BY b, ch", args).fetchall():
+                    for b, ch, v, a, sv, sa, st, sc in con.execute(sql + " GROUP BY b, ch", args).fetchall():
+                        self.has_selected_values |= any((wanted and value is not None) for wanted, value in (
+                            (want_v, v), (want_a, a), (want_sv, sv), (want_sa, sa),
+                            (want_step, sc), (want_status, st)))
                         if want_v:
-                            series.setdefault(f"P{ch} V", {})[b] = round(v, 4) if v is not None else ""
+                            series.setdefault(f"P{ch} V", {})[b] = round(v, 4) if v is not None else 0.0
                         if want_a:
-                            series.setdefault(f"P{ch} A", {})[b] = round(a, 5) if a is not None else ""
+                            series.setdefault(f"P{ch} A", {})[b] = round(a, 5) if a is not None else 0.0
+                        if want_sv:
+                            series.setdefault(f"P{ch} 설정 V", {})[b] = round(sv, 4) if sv is not None else ""
+                        if want_sa:
+                            series.setdefault(f"P{ch} 설정 A", {})[b] = round(sa, 5) if sa is not None else ""
                         if want_step:
                             series.setdefault(f"P{ch} STEP", {})[b] = sc
-                        if want_st:
+                        if want_status:
                             series.setdefault(f"P{ch} 상태", {})[b] = st
-                if chamber and ("온도" in items or "습도" in items):
-                    sql = (f"SELECT time_bucket(to_seconds(?), ts) AS b, {agg('pv_t')}, {agg('pv_h')} "
+                if chamber and (want_t or want_h or want_set_t or want_set_h):
+                    sql = (f"SELECT time_bucket(to_seconds(?), ts) AS b, {agg('pv_t')}, {agg('pv_h')}, "
+                           f"{txt('sp_t')}, {txt('sp_h')} "
                            "FROM chamber_sample WHERE ts BETWEEN ? AND ? GROUP BY b")
-                    for b, pt, ph in con.execute(sql, [int(interval_s), t0, t1]).fetchall():
-                        if "온도" in items:
-                            series.setdefault("온도 ℃", {})[b] = round(pt, 2)
-                        if "습도" in items:
-                            series.setdefault("습도 %", {})[b] = round(ph, 2)
+                    for b, pt, ph, st, sh in con.execute(sql, [int(interval_s), t0, t1]).fetchall():
+                        self.has_selected_values |= any((wanted and value is not None) for wanted, value in (
+                            (want_t, pt), (want_h, ph), (want_set_t, st), (want_set_h, sh)))
+                        if want_t:
+                            series.setdefault("온도 ℃", {})[b] = round(pt, 2) if pt is not None else 0.0
+                        if want_h:
+                            series.setdefault("습도 %", {})[b] = round(ph, 2) if ph is not None else 0.0
+                        if want_set_t:
+                            series.setdefault("설정 온도 ℃", {})[b] = round(st, 2) if st is not None else ""
+                        if want_set_h:
+                            series.setdefault("설정 습도 %", {})[b] = round(sh, 2) if sh is not None else ""
             finally:
                 con.close()
-        order = {"V": 0, "A": 1, "STEP": 2, "상태": 3, "℃": 0, "%": 1}
-        cols = sorted(series, key=lambda c: (not c.startswith("P"), c.split(" ")[0] if c.startswith("P") else "",
-                                             order.get(c.split(" ")[-1], 9), c))
+        # 선택 채널은 측정 행이 전혀 없어도 열을 유지한다. 설정값은 DB에 기록된 경우에만 채운다.
+        for ch in channels:
+            if want_v:
+                series.setdefault(f"P{ch} V", {})
+            if want_a:
+                series.setdefault(f"P{ch} A", {})
+            if want_step:
+                series.setdefault(f"P{ch} STEP", {})
+            if want_status:
+                series.setdefault(f"P{ch} 상태", {})
+        order = {"V": 0, "설정 V": 1, "A": 2, "설정 A": 3, "STEP": 4, "상태": 5}
+        def sort_key(c):
+            if c.startswith("P") and c[1:2].isdigit():
+                parts = c.split(" ", 1)
+                return (0, int(parts[0][1:]), order.get(parts[1], 9))
+            return (1, 0, {"온도 ℃": 0, "설정 온도 ℃": 1, "습도 %": 2, "설정 습도 %": 3}.get(c, 9))
+        cols = sorted(series, key=sort_key)
         times = sorted({t for s in series.values() for t in s})
-        rows = [[t] + [series[c].get(t, "") for c in cols] for t in times]
+        def missing(c):
+            return 0.0 if c in ("온도 ℃", "습도 %") or (
+                c.startswith("P") and "설정" not in c and c.endswith((" V", " A"))) else ""
+        rows = [[t] + [series[c].get(t, missing(c)) for c in cols] for t in times]
         return ["시각"] + cols, rows
 
     def events(self, t0: datetime, t1: datetime, kinds: list[str] | None = None) -> list[tuple]:

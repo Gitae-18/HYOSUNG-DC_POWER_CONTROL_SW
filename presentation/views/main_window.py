@@ -53,6 +53,7 @@ class MainWindow(QMainWindow):
         self.snap = None
         self.sel = {1}                          # 그래프 대상 채널 (카드 클릭·POWER 칩으로 선택)
         self.items = {"V": True, "A": True, "T": True, "H": True}
+        self.set_items = {"V": True, "A": True, "T": True, "H": True}
         self.range_s = cfg.graph_default_min * 60
         self.follow = True
         self.buf = {i: deque(maxlen=MAXPTS) for i in range(1, 7)}
@@ -112,7 +113,7 @@ class MainWindow(QMainWindow):
             g.addWidget(c, (i - 1) // 3, (i - 1) % 3)
             self.cards[i] = c
         top.addWidget(pb, 2)
-        self.btn_clear = pb.add_title_button("알람 전체 해제", "전류 기준 이탈·OCP 알람을 모두 해제", self.clear_alarms)
+        self.btn_clear = pb.add_title_button("알람 전체 해제", "전류·전압 기준 이탈 및 OCP 알람 해제", self.clear_alarms)
         # ---------------- C
         pc = Panel("챔버 (NEX1200)")
         cl = pc.body_layout("v", 10, 8)
@@ -193,13 +194,6 @@ class MainWindow(QMainWindow):
             self.ch_btns[i] = b
             tb.addWidget(b)
         tb.addSpacing(14)
-        self.item_cb = {}
-        for k, name in [("V", "Voltage"), ("A", "Current"), ("T", "Temp"), ("H", "Humidity")]:
-            cb = QCheckBox(name)
-            cb.setChecked(self.items[k])
-            cb.toggled.connect(lambda on, kk=k: self.set_item(kk, on))
-            self.item_cb[k] = cb
-            tb.addWidget(cb)
         # 2026-11-16: 한 줄 — POWER · 항목 · [그래프 조작] · 표시 범위
         for b in self.ch_btns.values():
             b.setToolTip("클릭 = 그래프에 표시 / 다시 클릭 = 해제 · 전압 실선, 전류 파선")
@@ -232,11 +226,37 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.lbl_span)
         tb.addStretch(1)
         dl.addLayout(tb)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        filter_row.addWidget(label("현재 입력 데이터", sub=True, size=9))
+        self.item_cb = {}
+        self.set_item_cb = {}
+        for target, states, prefix, handler in ((self.item_cb, self.items, "현재", self.set_item),
+                                                 (self.set_item_cb, self.set_items, "설정", self.set_set_item)):
+            if prefix == "설정":
+                filter_row.addSpacing(16)
+                filter_row.addWidget(label("설정 데이터", sub=True, size=9))
+                self.cb_set_all = QCheckBox("전체")
+                self.cb_set_all.setProperty("monitorSet", True)
+                self.cb_set_all.setChecked(True)
+                self.cb_set_all.toggled.connect(self.set_all_set_items)
+                filter_row.addWidget(self.cb_set_all)
+            for k, name in (("V", "전압"), ("A", "전류"), ("T", "온도"), ("H", "습도")):
+                cb = QCheckBox(name)
+                if prefix == "설정":
+                    cb.setProperty("monitorSet", True)
+                cb.setChecked(states[k])
+                cb.toggled.connect(lambda on, kk=k, fn=handler: fn(kk, on))
+                target[k] = cb
+                filter_row.addWidget(cb)
+        filter_row.addStretch(1)
+        dl.addLayout(filter_row)
         pg.setConfigOptions(antialias=True)
         # 축 3개: 왼쪽 = 전압(V), 오른쪽 1 = 전류(A), 오른쪽 2 = 온도(℃)·습도(%)
         # 값의 크기가 달라도(전류 0.5 A, 온도 25 ℃) 각자 축에서 잘 보이도록 ViewBox 를 나눠 겹쳐 그린다.
         self.plot = new_plot(x_only=True, date_axis=True)
         pi = self.plot.getPlotItem()
+        pi.setMenuEnabled(False)
         self.vb_v = pi.vb
         # 줌·이동은 시간축만(ZoomViewBox x_only), 세로축은 항상 자동 맞춤
         self.gtools = GraphTools(self.vb_v, on_fit=self.fit, on_reset=self.reset_graph, save_widget=self.plot,
@@ -252,6 +272,7 @@ class MainWindow(QMainWindow):
         pi.layout.addItem(self.ax_th, 2, 3)
         self.vb_a, self.vb_th = pg.ViewBox(), pg.ViewBox()
         for vb, ax in ((self.vb_a, self.ax_a), (self.vb_th, self.ax_th)):
+            vb.setMenuEnabled(False)
             pi.scene().addItem(vb)
             ax.linkToView(vb)
             vb.setXLink(self.vb_v)
@@ -347,11 +368,12 @@ class MainWindow(QMainWindow):
         for d in s["channels"]:
             self.cards[d["ch"]].update_view(d, d["ch"] in self.sel)
             if d["status"] != "ERR":
-                self.buf[d["ch"]].append((ts, d["v"], d["a"]))
+                self.buf[d["ch"]].append((ts, d["v"], d["a"], d["cv"], d["cc"]))
         c = s["chamber"]
         if c:
-            if c["valid_t"] and c["valid_h"]:
-                self.cbuf.append((ts, c["pv_t"], c["pv_h"]))
+            if s["chamber_ok"]:
+                self.cbuf.append((ts, c["pv_t"] if c["valid_t"] else float("nan"),
+                                  c["pv_h"] if c["valid_h"] else float("nan"), c["sp_t"], c["sp_h"]))
             for k in ("pv_t", "sp_t", "pv_h", "sp_h"):
                 self.vb[k].set(c[k])
             self.dev_t.set(None if c["pv_t"] is None else c["pv_t"] - c["sp_t"], c["running"])
@@ -493,6 +515,21 @@ class MainWindow(QMainWindow):
         self.items[k] = on
         self.redraw()
 
+    def set_set_item(self, k, on):
+        self.set_items[k] = on
+        self.cb_set_all.blockSignals(True)
+        self.cb_set_all.setChecked(all(self.set_items.values()))
+        self.cb_set_all.blockSignals(False)
+        self.redraw()
+
+    def set_all_set_items(self, on):
+        for k, cb in self.set_item_cb.items():
+            cb.blockSignals(True)
+            cb.setChecked(on)
+            cb.blockSignals(False)
+            self.set_items[k] = on
+        self.redraw()
+
     MIN_RANGE_S, MAX_RANGE_S = 600, 24 * 3600
 
     def set_range(self, s):
@@ -551,15 +588,23 @@ class MainWindow(QMainWindow):
             xs = [p[0] for p in b]
             col = T.CH_COLORS[i]
             if self.items["V"]:
-                out.append((f"P{i} 전압", col, Qt.SolidLine, xs, [p[1] for p in b], "V"))
+                out.append((f"P{i} 현재 전압", col, Qt.SolidLine, xs, [p[1] for p in b], "V"))
             if self.items["A"]:
-                out.append((f"P{i} 전류", col, Qt.DashLine, xs, [p[2] for p in b], "A"))
+                out.append((f"P{i} 현재 전류", col, Qt.DashLine, xs, [p[2] for p in b], "A"))
+            if self.set_items["V"]:
+                out.append((f"P{i} 설정 전압", col, Qt.DashDotLine, xs, [p[3] for p in b], "V"))
+            if self.set_items["A"]:
+                out.append((f"P{i} 설정 전류", col, Qt.DotLine, xs, [p[4] for p in b], "A"))
         if self.cbuf:
             xs = [p[0] for p in self.cbuf]
             if self.items["T"]:
-                out.append(("온도", T.TEMP_COLOR, Qt.SolidLine, xs, [p[1] for p in self.cbuf], "TH"))
+                out.append(("현재 온도", T.TEMP_COLOR, Qt.SolidLine, xs, [p[1] for p in self.cbuf], "TH"))
             if self.items["H"]:
-                out.append(("습도", T.HUMI_COLOR, Qt.DotLine, xs, [p[2] for p in self.cbuf], "TH"))
+                out.append(("현재 습도", T.HUMI_COLOR, Qt.DashLine, xs, [p[2] for p in self.cbuf], "TH"))
+            if self.set_items["T"]:
+                out.append(("설정 온도", T.TEMP_COLOR, Qt.DashDotLine, xs, [p[3] for p in self.cbuf], "TH"))
+            if self.set_items["H"]:
+                out.append(("설정 습도", T.HUMI_COLOR, Qt.DotLine, xs, [p[4] for p in self.cbuf], "TH"))
         return out
 
     def _rebuild_realtime_legend(self, series):
@@ -572,7 +617,7 @@ class MainWindow(QMainWindow):
             widget.setParent(None)
             widget.deleteLater()
         self._legend_widgets.clear()
-        line_style = {Qt.SolidLine: "solid", Qt.DashLine: "dashed", Qt.DotLine: "dotted"}
+        line_style = {Qt.SolidLine: "solid", Qt.DashLine: "dashed", Qt.DotLine: "dotted", Qt.DashDotLine: "dashed"}
         for index, (name, color, style, *_rest) in enumerate(series):
             entry = QWidget()
             row = QHBoxLayout(entry)
@@ -587,7 +632,7 @@ class MainWindow(QMainWindow):
             text.setStyleSheet(f"color: {T.TXT}; font-size: 9pt;")
             row.addWidget(swatch)
             row.addWidget(text)
-            self.legend_layout.addWidget(entry, index // 7, index % 7, Qt.AlignLeft)
+            self.legend_layout.addWidget(entry, index // 6, index % 6, Qt.AlignLeft)
             self._legend_widgets.append(entry)
         self._legend_names = names
 
@@ -608,7 +653,7 @@ class MainWindow(QMainWindow):
         self._rebuild_realtime_legend(series)
         # 범례 항목 수에 맞춰 전용 공간만 확보한다. 데이터가 그려지는 ViewBox와는
         # 완전히 분리되어 있어 선이 범례 글자/샘플을 침범하지 않는다.
-        legend_rows = (len(series) + 6) // 7
+        legend_rows = (len(series) + 5) // 6
         self.legend_view.setVisible(bool(legend_rows))
         self.legend_view.setFixedHeight(26 * legend_rows if legend_rows else 0)
         used = {s[5] for s in series}
@@ -690,6 +735,8 @@ class MainWindow(QMainWindow):
         for d in (self.snap or {}).get("channels", []):
             if d.get("i_alarm"):
                 out.append(f"P{d['ch']:02d} 전류 기준 이탈 · {d['i_alarm']}")
+            if d.get("v_alarm"):
+                out.append(f"P{d['ch']:02d} 전압 기준 이탈 · {d['v_alarm']}")
             if d["status"] == "OCP":
                 out.append(f"P{d['ch']:02d} OCP 차단")
         return out

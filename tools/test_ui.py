@@ -55,8 +55,17 @@ pump(5)
 c1 = win.snap["channels"][0]
 ok(bool(c1["i_alarm"]), f"P1 전류 기준 이탈 알람: {c1['i_alarm']}")
 ok(not win.snap["channels"][1]["i_alarm"], "P2 범위 안 → 알람 없음")
-ok(win.cards[1].bar_i.state()[1] == "이상", f"P1 전류 편차 막대 '이상' (측정 < Min) — {win.cards[1].bar_i.state()[1]}")
-ok(win.cards[2].bar_i.state()[1] == "안정", f"P2 전류 편차 막대 '안정' — {win.cards[2].bar_i.state()[1]}")
+ok(win.cards[1].bar_v.unit == "V" and win.cards[1].lbl_dev.text() == "전압 편차", "Power 카드 전압 편차 표시")
+ok("설정 전압" in win.cards[1].lbl_set_v.text() and "설정 전류" in win.cards[1].lbl_set_a.text(),
+   "Power 카드 설정 전압·전류 표시")
+ok("P1 설정 전압" in win.curves and "P1 설정 전류" in win.curves and
+   "설정 온도" in win.curves and "설정 습도" in win.curves, "설정값 4종 실시간 그래프")
+win.cb_set_all.click()
+ok(not any(win.set_items.values()) and not any("설정" in name for name in win.curves), "설정값 전체 끄기")
+win.set_item_cb["V"].click()
+ok(win.set_items["V"] and not win.set_items["A"] and win.items["V"], "설정 전압만 켜기 · 현재값 유지")
+win.cb_set_all.click()
+ok(all(win.set_items.values()), "설정값 전체 다시 켜기")
 ok("알람 전체 해제 (" in win.btn_clear.text(), f"해제 버튼 표시: {win.btn_clear.text()}")
 ok(win.cards[1].lbl_v.text().count(".") == 1 and len(win.cards[1].lbl_v.text().split(".")[1]) == 2, f"카드 소수 2자리 {win.cards[1].lbl_v.text()} / {win.cards[1].lbl_a.text()}")
 win.grab().save(f"{OUT}/01_main_alarm.png")
@@ -88,25 +97,27 @@ top_h, pd_h = win.top_w.height(), win.panels["pd"].height()
 ok(abs(top_h - pd_h) < 40, f"기본 높이 위 {top_h} / 아래 {pd_h} (50 : 50)")
 ok(win.legend_view.isVisible() and win.legend_view.parentWidget() is not win.plot,
    "실시간 그래프 범례가 데이터 영역 밖의 전용 영역에 표시")
-ok(win.legend_view.height() == 26 * ((len(win._series()) + 6) // 7),
+ok(win.legend_view.height() == 26 * ((len(win._series()) + 5) // 6),
    f"범례 항목 수에 따라 높이 확보 ({len(win._series())}개 / {win.legend_view.height()}px)")
 ok(win.legend_content.x() <= 10 and win.legend_content.sizeHint().width() < win.legend_view.width() * 0.75,
    f"범례 항목 좌측 밀착 정렬 (x={win.legend_content.x()}, 폭={win.legend_content.sizeHint().width()}px)")
 # P6만 선택한 상태에서 ALL 전환 시 기존 P6 범례가 남아 중복되던 회귀 검사
 win.sel = {6}; win.redraw(); win.on_ch_chip("All"); pump(0.1)
 all_legend_names = list(win._legend_names)
-expected_legend_names = [f"P{i} {kind}" for i in range(1, 7) for kind in ("전압", "전류")] + ["온도", "습도"]
+expected_legend_names = [f"P{i} {kind}" for i in range(1, 7)
+                         for kind in ("현재 전압", "현재 전류", "설정 전압", "설정 전류")]
+expected_legend_names += ["현재 온도", "현재 습도", "설정 온도", "설정 습도"]
 ok(all_legend_names == expected_legend_names and len(all_legend_names) == len(set(all_legend_names)),
    f"P6 개별 → ALL 범례 중복 없이 순서대로 표시 ({len(all_legend_names)}개)")
-ok(len(win._legend_widgets) == 14 and
+ok(len(win._legend_widgets) == 28 and
    len({(win.legend_layout.getItemPosition(i)[0], win.legend_layout.getItemPosition(i)[1])
-        for i in range(win.legend_layout.count())}) == 14,
-   "ALL 범례 14개가 서로 다른 Grid 칸에 배치")
+        for i in range(win.legend_layout.count())}) == 28,
+   "ALL 범례 28개가 서로 다른 Grid 칸에 배치")
 win.grab().save(f"{OUT}/04a_main_graph_all_legend.png")
 win.sel = {1, 2, 3, 6}; win.sync_chips(); win.redraw()
-# ---- 3 전류 편차 막대
-c4 = win.cards[1].bar_i
-ok(c4.state()[1] in ("안정", "이상", "기준 없음"), f"P01 전류 편차 막대: {c4.state()[1]} (편차 {c4.dev:+.2f} A)")
+# ---- 전압 편차 막대
+c4 = win.cards[1].bar_v
+ok(c4.unit == "V" and c4.dev is not None, f"P01 전압 편차 막대: {c4.state()[1]} (편차 {c4.dev:+.2f} V)")
 win.grab().save(f"{OUT}/04_main_graph.png")
 # ---- 10 JPEG
 SAVE["save"] = os.path.join(HOME, "g.jpg"); p = win.gtools.save()
@@ -140,7 +151,7 @@ d.tbl.cellClicked.emit(3, 5); ok(d.chs() == [5], "행 다시 클릭 = 해제")
 pump(1.2); ok(d.chs() == [5], "1초 갱신 후에도 체크 유지")
 d.lim.set(1.0, 20.0); d.set_limits(); pump(1.2)
 ok(hub.ch[5].i_min == 1.0 and hub.ch[5].i_max == 20.0, "Test Power 기준 적용 P05")
-ok(cfg.i_limits.get("5") == [1.0, 20.0], "기준 config 저장")
+ok(cfg.test_i_limits.get("5") == [1.0, 20.0], "Test Power 기준 config 저장")
 record_answers.append(False); prompts_before = len([x for x in widgets_confirm_log if isinstance(x, tuple) and x[0] == "record"])
 d.power(True); pump(1.3)
 prompts_after = len([x for x in widgets_confirm_log if isinstance(x, tuple) and x[0] == "record"])

@@ -14,7 +14,7 @@ from __future__ import annotations
 import html
 
 from PySide6.QtCore import Qt, Signal, QSize, QRectF, QRegularExpression
-from PySide6.QtGui import QPainter, QColor, QPen, QFont, QRegularExpressionValidator
+from PySide6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics, QRegularExpressionValidator
 from PySide6.QtWidgets import (QFrame, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QMessageBox,
                                QGridLayout, QSizePolicy, QToolButton, QTableWidget, QTableWidgetItem,
                                QStyledItemDelegate, QLineEdit, QInputDialog)
@@ -287,9 +287,9 @@ class PowerCard(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         g = QGridLayout(self)
-        g.setContentsMargins(12, 8, 12, 8)
-        g.setHorizontalSpacing(8)
-        g.setVerticalSpacing(2)
+        g.setContentsMargins(8, 4, 8, 4)
+        g.setHorizontalSpacing(5)
+        g.setVerticalSpacing(0)
         self.lbl_name = QLabel()
         self.lbl_status = QLabel()
         self.lbl_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -304,28 +304,38 @@ class PowerCard(QFrame):
         self.lbl_v, self.lbl_a = QLabel("0.00"), QLabel("0.00")
         for l in (self.lbl_v, self.lbl_a):
             l.setObjectName("big")
+            l.setStyleSheet("font-size: 19pt; font-weight: bold;")
         g.addWidget(self.lbl_v, 3, 0, 1, 2)
         g.addWidget(self.lbl_a, 3, 2, 1, 2)
+        self.lbl_set_v = label("", sub=True, size=9)
+        self.lbl_set_a = label("", sub=True, size=9)
+        g.addWidget(self.lbl_set_v, 4, 0, 1, 2)
+        g.addWidget(self.lbl_set_a, 4, 2, 1, 2)
         line2 = QFrame()
         line2.setFixedHeight(1)
         line2.setStyleSheet(f"background:{T.BRD};")
-        g.addWidget(line2, 4, 0, 1, 4)
+        g.addWidget(line2, 5, 0, 1, 4)
         self.lbl_ocp, self.lbl_step, self.lbl_cyc = QLabel(), QLabel(), QLabel()
         self.lbl_el = QLabel()
         for i, l in enumerate((self.lbl_ocp, self.lbl_step, self.lbl_cyc)):
-            g.addWidget(l, 5, i if i < 2 else 2, 1, 1 if i < 2 else 2)
+            l.setStyleSheet("font-size: 9pt;")
+            g.addWidget(l, 6, i if i < 2 else 2, 1, 1 if i < 2 else 2)
         # 2026-11-13: 전류 기준 Min/Max + 기준 이탈 알람 (알람 전체 해제 전까지 유지)
         self.lbl_lim = QLabel()
+        self.lbl_vlim = QLabel()
         self.lbl_ialarm = QLabel()
         self.lbl_ialarm.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        # 2026-11-16: 전류 편차 막대 (설정 전류 기준, 허용 범위 = 전류 기준 Min~Max)
-        self.lbl_dev = label("전류 편차", sub=True, size=9)
-        self.bar_i = CurrentBar()
-        g.addWidget(self.lbl_dev, 6, 0, 1, 1)
-        g.addWidget(self.bar_i, 6, 1, 1, 3)
-        g.addWidget(self.lbl_lim, 7, 0, 1, 2)
-        g.addWidget(self.lbl_ialarm, 7, 2, 1, 2)
-        g.addWidget(self.lbl_el, 8, 0, 1, 4)
+        self.lbl_dev = label("전압 편차", sub=True, size=8.5)
+        self.bar_v = VoltageBar()
+        g.addWidget(self.lbl_dev, 7, 0, 1, 1)
+        g.addWidget(self.bar_v, 7, 1, 1, 3)
+        g.addWidget(self.lbl_lim, 8, 0, 1, 2)
+        g.addWidget(self.lbl_ialarm, 8, 2, 1, 2)
+        g.addWidget(self.lbl_vlim, 9, 0, 1, 4)
+        g.addWidget(self.lbl_el, 10, 0, 1, 4)
+        self.lbl_lim.setStyleSheet("font-size: 8.5pt;")
+        self.lbl_vlim.setStyleSheet("font-size: 8.5pt;")
+        self.lbl_el.setStyleSheet("font-size: 8.5pt;")
 
     @staticmethod
     def _kv(k, v, color=T.TXT):
@@ -341,6 +351,8 @@ class PowerCard(QFrame):
         # 2026-11-13: 전압·전류 소수점 2자리
         self.lbl_v.setText("---" if err else f"{d['v']:.2f}")
         self.lbl_a.setText("---" if err else f"{d['a']:.2f}")
+        self.lbl_set_v.setText(self._kv("설정 전압", f"<b>{d['cv']:.2f} V</b>"))
+        self.lbl_set_a.setText(self._kv("설정 전류", f"<b>{d['cc']:.2f} A</b>"))
         ocp = d["ocp"]
         warn = ocp > 0 and d["a"] >= 0.8 * ocp
         self.lbl_ocp.setText(self._kv("OCP", "---" if err else f"{ocp:.2f}", T.YEL if warn else T.TXT))
@@ -348,29 +360,36 @@ class PowerCard(QFrame):
         self.lbl_cyc.setText(self._kv("CYC", d["cycle"]))
         lo, hi = d.get("i_min"), d.get("i_max")
         ial = d.get("i_alarm") or ""
+        vlo, vhi = d.get("v_min"), d.get("v_max")
+        val = d.get("v_alarm") or ""
         if lo is None and hi is None:
             self.lbl_lim.setText(self._kv("전류 기준", "미설정", T.DIM))
         else:
             rng = f"{'—' if lo is None else f'{lo:.2f}'} ~ {'—' if hi is None else f'{hi:.2f}'} A"
             self.lbl_lim.setText(self._kv("전류 기준", rng, T.RED if ial else T.TXT))
-        self.lbl_ialarm.setText(f"<span style='color:{T.RED}'><b>⚠ 기준 이탈</b></span>" if ial else "")
-        self.bar_i.set_current(None if err else d["a"], d["cc"], lo, hi, bool(d.get("on")) and not err)
-        self.bar_i.setToolTip(f"측정 {d['a']:.2f} A − 설정 {d['cc']:.2f} A = 편차 {d['a'] - d['cc']:+.2f} A\n"
-                              "초록 구간 = 전류 기준 Min ~ Max (허용 범위)")
-        self.lbl_ialarm.setToolTip(ial)
-        self.setToolTip(f"전류 기준 이탈: {ial}\n메인 화면 [알람 전체 해제] 로 해제" if ial else "")
+        if vlo is None and vhi is None:
+            self.lbl_vlim.setText(self._kv("전압 기준", "미설정", T.DIM))
+        else:
+            vrng = f"{'—' if vlo is None else f'{vlo:.2f}'} ~ {'—' if vhi is None else f'{vhi:.2f}'} V"
+            self.lbl_vlim.setText(self._kv("전압 기준", vrng, T.RED if val else T.TXT))
+        self.lbl_ialarm.setText(f"<span style='color:{T.RED}'><b>⚠ 기준 이탈</b></span>" if ial or val else "")
+        self.bar_v.set_voltage(None if err else d["v"], d["cv"], bool(d.get("on")) and not err)
+        self.bar_v.setToolTip(f"측정 {d['v']:.2f} V − 설정 {d['cv']:.2f} V = 편차 {d['v'] - d['cv']:+.2f} V")
+        alarm_tip = "\n".join(x for x in (f"전류 기준 이탈: {ial}" if ial else "",
+                                           f"전압 기준 이탈: {val}" if val else "") if x)
+        self.lbl_ialarm.setToolTip(alarm_tip)
+        self.setToolTip(f"{alarm_tip}\n메인 화면 [알람 전체 해제] 로 해제" if alarm_tip else "")
         el = "COM 응답 없음 · 재연결 중" if err else d["elapsed"]
-        fn = f"   <span style='color:{T.SUB}'>{d['func']}</span>" if d["func"] else ""
-        if ial:
-            fn += f"   <span style='color:{T.RED}'>{html.escape(ial)}</span>"
+        func = self.lbl_el.fontMetrics().elidedText(d["func"], Qt.ElideRight, max(60, self.width() // 2)) if d["func"] else ""
+        fn = f"   <span style='color:{T.SUB}'>{html.escape(func)}</span>" if func else ""
         self.lbl_el.setText(self._kv("경과", el) + fn)
         set_state(self, "err", err)
         sel = selected and not err
-        key = (sel, bool(ial))
+        key = (sel, bool(ial or val))
         if key != getattr(self, "_sel", None):
             self._sel = key
             # 전류 기준 이탈 = 빨간 테두리·배경 (선택 표시보다 우선), 선택(그래프 표시) 중이면 테두리를 채널 색으로
-            if ial:
+            if ial or val:
                 self.setStyleSheet(f"QFrame#card {{ border: 3px solid {T.RED}; background: #3A2226; }}")
             elif sel:
                 self.setStyleSheet(f"QFrame#card {{ border: 2px solid {col}; }}")
@@ -462,9 +481,10 @@ class DeviationBar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        text_w = self.text_w
-        bw = max(80, w - text_w - 8)
-        ty = h / 2 - 10
+        text_w = min(self.text_w, max(85, w * 0.56))
+        bw = max(40, w - text_w - 6)
+        # 눈금은 트랙 아래에 그리므로 위쪽에 공간을 남긴다.
+        ty = max(2, (h - 32) / 2 + 3)
         track = QRectF(0, ty, bw, 12)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(T.INP))
@@ -489,24 +509,32 @@ class DeviationBar(QWidget):
         p.drawLine(int(cx), int(track.top() - 3), int(cx), int(track.bottom() + 3))
         # 눈금 글자: -scale · 0 · +scale
         f = QFont(self.font())
-        f.setPointSizeF(8)
+        f.setPointSizeF(7.5)
         p.setFont(f)
         p.setPen(QColor(T.DIM))
-        ly = track.bottom() + 3
+        ly = track.bottom() + 2
         tk = self._tick(self.scale)
-        p.drawText(QRectF(0, ly, 60, 14), Qt.AlignLeft | Qt.AlignTop, f"-{tk}")
-        p.drawText(QRectF(cx - 30, ly, 60, 14), Qt.AlignHCenter | Qt.AlignTop, "0")
-        p.drawText(QRectF(bw - 60, ly, 60, 14), Qt.AlignRight | Qt.AlignTop, f"+{tk}")
+        tick_w = bw / 3
+        p.drawText(QRectF(0, ly, tick_w, 14), Qt.AlignLeft | Qt.AlignTop, f"-{tk}")
+        p.drawText(QRectF(tick_w, ly, tick_w, 14), Qt.AlignHCenter | Qt.AlignTop, "0")
+        p.drawText(QRectF(2 * tick_w, ly, tick_w, 14), Qt.AlignRight | Qt.AlignTop, f"+{tk}")
         # 값 · 판정
-        f.setPointSizeF(12)
+        f.setPointSizeF(10)
         f.setBold(True)
+        val = "---" if self.dev is None else f"{self.dev:+.{self.decimals}f} {self.unit}"
+        if self.dev is None:
+            txt = ""
+        status_font = QFont(f)
+        status_font.setPointSizeF(8.5)
+        while f.pointSizeF() > 7.5 and (QFontMetrics(f).horizontalAdvance(val) +
+                                        QFontMetrics(status_font).horizontalAdvance(txt) + 14 > text_w):
+            f.setPointSizeF(f.pointSizeF() - 0.5)
         p.setFont(f)
         p.setPen(QColor(col))
-        val = "---" if self.dev is None else f"{self.dev:+.{self.decimals}f} {self.unit}"
-        p.drawText(QRectF(bw + 8, 0, 95, h), Qt.AlignVCenter | Qt.AlignRight, val)
-        f.setPointSizeF(10)
-        p.setFont(f)
-        p.drawText(QRectF(bw + 110, 0, text_w - 102, h), Qt.AlignVCenter | Qt.AlignLeft, txt)
+        value_w = min(text_w - 8, QFontMetrics(f).horizontalAdvance(val) + 5)
+        p.drawText(QRectF(bw + 5, 0, value_w, h), Qt.AlignVCenter | Qt.AlignLeft, val)
+        p.setFont(status_font)
+        p.drawText(QRectF(bw + value_w + 7, 0, text_w - value_w - 7, h), Qt.AlignVCenter | Qt.AlignLeft, txt)
         p.end()
 
     @staticmethod
@@ -529,7 +557,7 @@ class CurrentBar(DeviationBar):
 
     def __init__(self, parent=None):
         super().__init__("A", 0.0, 1.0, parent)
-        self.setMinimumHeight(30)
+        self.setMinimumHeight(34)
         self.meas = self.setv = None
         self.lo = self.hi = None
 
@@ -557,6 +585,22 @@ class CurrentBar(DeviationBar):
             return T.SUB, "기준 없음"
         ok = (self.lo is None or self.meas >= self.lo) and (self.hi is None or self.meas <= self.hi)
         return (T.GRN, "안정") if ok else (T.RED, "이상")
+
+
+class VoltageBar(DeviationBar):
+    """측정 전압과 설정 전압의 차이. 허용 기준과 별도로 편차만 표시한다."""
+
+    decimals = 2
+    text_w = 132
+
+    def __init__(self, parent=None):
+        super().__init__("V", 0.1, 1.0, parent)
+        self.setMinimumHeight(34)
+
+    def set_voltage(self, measured, target, active):
+        dev = None if measured is None or target is None else measured - target
+        self.scale = max(1.0, abs(dev or 0) * 1.5)
+        self.set(dev, active)
 
 
 def confirm(parent, title, text, ok="확인", cancel="취소", warn=False) -> bool:

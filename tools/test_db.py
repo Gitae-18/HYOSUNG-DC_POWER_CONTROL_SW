@@ -44,6 +44,7 @@ class FakeDate(date):
 class R:  # ChamberReading 대용
     def __init__(self, t):
         self.pv_t, self.sp_t, self.pv_h, self.sp_h, self.mv_t, self.mv_h = t, 25.0, 50.0, 50.0, 40.0, 20.0
+        self.valid_t = self.valid_h = True
         self.running, self.mode, self.pattern, self.segment, self.error = True, "fix", 0, 0, ""
 
 
@@ -72,6 +73,7 @@ for k in range(10):
     lg.power_sample(1, t0 + timedelta(seconds=k), dict(status="RUN", set_v=12, set_a=5, volt=12.0, curr=1.0 + k / 10,
                                                        ocp=5, step="1/1", cycle="1/1", elapsed_s=k))
     lg.chamber(t0 + timedelta(seconds=k), R(30 + k / 10))
+lg.power_sample(4, t0, dict(status="OFF", set_v=14.0, set_a=6.0, volt=None, curr=None))
 lg.flush()
 FakeDate.today_value = today + timedelta(days=1)          # 자정이 지남
 for k in range(10, 20):
@@ -84,6 +86,29 @@ q = ResultQuery(root, lg)
 cols, rows = q.query(t0 - timedelta(minutes=1), t0 + timedelta(minutes=1), 1, [1], True, ["전압", "전류", "온도"])
 check("두 파일에 걸친 1초 조회 = 20행", len(rows) == 20, len(rows))
 check("열 순서 P1 V, P1 A, 온도", cols == ["시각", "P1 V", "P1 A", "온도 ℃"], cols)
+cols2, rows2 = q.query(t0 - timedelta(minutes=1), t0 + timedelta(minutes=1), 1, [1, 4, 5, 6], True,
+                       ["전압", "전류", "설정 전압", "설정 전류", "온도", "습도", "설정 온도", "설정 습도"])
+check("측정 없는 선택 채널 P4~P6도 0으로 표시", len(rows2) == 20 and all(
+    rows2[0][cols2.index(f"P{ch} V")] == 0 and rows2[0][cols2.index(f"P{ch} A")] == 0
+    for ch in (4, 5, 6)), cols2)
+check("기록된 Power·챔버 설정값 조회", rows2[0][cols2.index("P1 설정 V")] == 12 and
+      rows2[0][cols2.index("P1 설정 A")] == 5 and rows2[0][cols2.index("설정 온도 ℃")] == 25,
+      rows2[0])
+check("측정 없는 채널의 기록된 설정값", rows2[0][cols2.index("P4 설정 V")] == 14.0 and
+      rows2[0][cols2.index("P4 V")] == 0.0, rows2[0])
+check("기록 없는 설정값은 열을 만들지 않음", "P5 설정 V" not in cols2, cols2)
+q.query(t0, t0 + timedelta(seconds=1), 1, [4], False, ["전압"])
+check("측정값 없이 생성된 0만 있으면 표시 데이터 없음", not q.has_selected_values)
+q.query(t0, t0 + timedelta(seconds=1), 1, [4], False, ["전압", "설정 전압"])
+check("측정값 없이 설정값만 있어도 표시 데이터 있음", q.has_selected_values)
+cols3, rows3 = q.query(t0 - timedelta(minutes=1), t0 + timedelta(minutes=1), 1, [1, 5], False,
+                       ["STEP/CYCLE", "상태"])
+check("STEP/CYCLE·상태는 기록 없는 선택 채널에도 빈 열 표시",
+      "P5 STEP" in cols3 and "P5 상태" in cols3 and
+      rows3[0][cols3.index("P5 STEP")] == "" and rows3[0][cols3.index("P5 상태")] == "", cols3)
+check("기록된 STEP/CYCLE·상태는 그대로 표시",
+      rows3[0][cols3.index("P1 STEP")] == "1/1 / 1/1" and
+      rows3[0][cols3.index("P1 상태")] == "RUN", rows3[0])
 cols, rows = q.query(t0 - timedelta(minutes=1), t0 + timedelta(minutes=1), 60, [1], True, ["전류"])
 check("1분 간격 = 2행(23:59, 00:00), 마지막 값", len(rows) == 2 and rows[0][1] == 1.9 and rows[1][1] == 2.0, rows)
 lg.end_run(1, "정상 종료")

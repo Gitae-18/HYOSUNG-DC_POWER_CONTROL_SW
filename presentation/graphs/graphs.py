@@ -69,6 +69,12 @@ class ZoomViewBox(pg.ViewBox):
         self.setMouseMode(self.PanMode if on else self.RectMode)
 
     # ---- 마우스
+    def mouseClickEvent(self, ev):
+        if ev.button() == Qt.RightButton:
+            ev.accept()
+            return
+        super().mouseClickEvent(ev)
+
     def wheelEvent(self, ev, axis=None):
         self.push()
         super().wheelEvent(ev, axis)
@@ -112,6 +118,7 @@ def new_plot(x_only=False, date_axis=False, **kw) -> pg.PlotWidget:
     """ZoomViewBox 를 쓰는 검정 배경 그래프."""
     axis = {"bottom": pg.DateAxisItem()} if date_axis else {}
     p = pg.PlotWidget(viewBox=ZoomViewBox(x_only=x_only), axisItems=axis, **kw)
+    p.getPlotItem().setMenuEnabled(False)
     p.setBackground("#000000")
     p.showGrid(x=True, y=True, alpha=0.25)
     return p

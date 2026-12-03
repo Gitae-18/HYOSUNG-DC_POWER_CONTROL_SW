@@ -4,7 +4,7 @@
 UI 는 call() 로 명령을 넣고, updated 시그널로 1초마다 스냅샷을 받는다.
 
 2026-11-13: 전류 기준 Min/Max (채널별) — 출력 중 전류가 한 번이라도 벗어나면 AL-09 를 띄우고 채널에 알람을 걸어 둔다.
-            알람은 clear_alarms() (메인 화면 [알람 전체 해제]) 전까지 유지. 기준값은 config.i_limits 에 저장.
+            알람은 clear_alarms() 전까지 유지. Function/Test Power 기준은 각각 저장한다.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from domain.models.function_model import Function, FunctionStore, hms
 
 ALARMS = {"AL-01": "NEX1200 통신 두절", "AL-02": "Power 통신 두절", "AL-03": "OCP 발생", "AL-04": "온/습도 목표 미도달",
           "AL-05": "NEX1200 에러", "AL-06": "파일 오류", "AL-07": "저장 공간 부족", "AL-08": "Power 장비 알람",
-          "AL-09": "전류 기준 이탈"}
+          "AL-09": "전류 기준 이탈", "AL-10": "전압 기준 이탈"}
 
 
 @dataclass
@@ -75,12 +75,15 @@ class Channel:
     last_log: float = 0.0
     i_min: float | None = None      # 전류 기준 (A), None = 사용 안 함
     i_max: float | None = None
+    v_min: float | None = None      # 전압 기준 (V), None = 사용 안 함
+    v_max: float | None = None
     i_alarm: str = ""               # 기준 이탈 내용 (빈 문자열 = 알람 없음), 해제 전까지 유지
+    v_alarm: str = ""
     i_hold: float = 0.0             # 이 시각(monotonic)까지는 기준 판정 안 함 (출력 ON·Step 전환 직후)
 
     @property
     def ocp(self):
-        return self.assign.ocp if self.assign else self.cc
+        return self.assign.ocp if self.assign and not self.manual else self.cc
 
     def view(self) -> dict:
         r = self.run
@@ -95,8 +98,10 @@ class Channel:
         return dict(ch=self.ch, name=self.name, status=self.status, v=self.v, a=self.a, on=self.on, cv=self.cv,
                     cc=self.cc, ocp=self.ocp, step=step, cycle=cyc, elapsed=hms(el),
                     func=self.assign.func if self.assign else "", cycles=self.assign.cycles if self.assign else 0,
+                    function_running=bool(self.run),
                     log_s=self.assign.log_s if self.assign else 0,
                     i_min=self.i_min, i_max=self.i_max, i_alarm=self.i_alarm,
+                    v_min=self.v_min, v_max=self.v_max, v_alarm=self.v_alarm,
                     progress=(f"{r.cycle}/{r.a.cycles} · {int(100 * ((r.cycle - 1) * r.func.total_s + sum(s.time_s for s in r.func.segments[:r.seg_i]) + r.seg_t) / max(1, r.a.cycles * r.func.total_s))}%" if r else "—"))
 
 
@@ -133,9 +138,8 @@ class DeviceHub(QObject):
             for i in range(1, 7)
         }
         self.ch = {i: Channel(i, cfg.powers[i - 1].name) for i in range(1, 7)}
-        for k, (lo, hi) in (cfg.i_limits or {}).items():
-            if int(k) in self.ch:
-                self.ch[int(k)].i_min, self.ch[int(k)].i_max = lo, hi
+        for c in self.ch.values():
+            self._activate_limits(c, "test")
         self.cr: ChamberReading | None = None
         self.chamber_record = False             # 챔버 단독 운전의 DB 저장 여부(운전 시작 팝업에서 결정)
         self.c_fails = 0
@@ -286,6 +290,7 @@ class DeviceHub(QObject):
                     c.status = "OFF"
                 # 프로그램 밖(장비 앞면 등)에서 켜진 출력도 저장되도록 수동운전으로 기록 시작 / 꺼지면 종료
                 if r.on and not c.run and not c.manual and c.status != "OCP":
+                    self._activate_limits(c, "test")
                     c.manual, c.manual_t0, c.status = True, time.monotonic(), "RUN"
                     c.manual_record = True       # 장비 전면에서 켠 출력은 기존 정책대로 자동 기록
                     c.i_hold = time.monotonic() + self.cfg.i_check_delay_s
@@ -321,6 +326,7 @@ class DeviceHub(QObject):
                 self._raise("AL-03", f"P{i:02d} {ALARMS['AL-03']} ({c.a:.2f} A > {c.ocp:.2f} A)")
                 continue
             self._check_current(c)
+            self._check_voltage(c)
             if c.run:
                 self._advance(c, dt)
 
@@ -340,23 +346,45 @@ class DeviceHub(QObject):
         c.i_alarm = f"{why} ({datetime.now():%m-%d %H:%M:%S})"
         self._raise("AL-09", f"P{c.ch:02d} {ALARMS['AL-09']}: {c.i_alarm}")
 
+    def _check_voltage(self, c: Channel):
+        """출력 중 측정 전압이 설정된 범위를 벗어나면 해제 전까지 알람을 유지한다."""
+        if c.v_alarm or not c.on or (c.v_min is None and c.v_max is None):
+            return
+        if not (c.run or c.manual) or time.monotonic() < c.i_hold:
+            return
+        lo, hi = c.v_min, c.v_max
+        if lo is not None and c.v < lo:
+            why = f"{c.v:.2f} V < Min {lo:.2f} V"
+        elif hi is not None and c.v > hi:
+            why = f"{c.v:.2f} V > Max {hi:.2f} V"
+        else:
+            return
+        c.v_alarm = f"{why} ({datetime.now():%m-%d %H:%M:%S})"
+        self._raise("AL-10", f"P{c.ch:02d} {ALARMS['AL-10']}: {c.v_alarm}")
+
     def _log_and_emit(self, t):
         # ---- DB 저장 (1초 주기, 2026-11-04 요구사항)
-        #   DC Power: 출력 중(Test Power·Function) 채널마다 1행
+        #   DC Power: 저장 중인 출력 채널 + 같은 시간대 대기 채널의 설정값
         #   챔버: NEX1200 운전 중이거나 DC Power 가 하나라도 출력 중이면 1행 (아무것도 동작하지 않으면 저장 안 함)
         ts = t.replace(microsecond=0)
         active = [c for c in self.ch.values() if c.run or c.manual]
         recorded = [c for c in active if (c.run and c.run.record) or (c.manual and c.manual_record)]
+        recorded_ids = {c.ch for c in recorded}
         if self.cr and self.c_fails < 3 and ((self.cr.running and self.chamber_record) or recorded):
             self.data.chamber(ts, self.cr)
-        for c in recorded:
+        # 대기 채널도 설정 CV/CC를 남겨 Result에서 측정값 0과 함께 조회할 수 있게 한다.
+        # '저장 없이 실행' 중인 채널은 기존 저장 선택을 존중해 제외한다.
+        idle = [c for c in self.ch.values() if recorded and self.enabled[c.ch] and not (c.run or c.manual)]
+        for c in [*recorded, *idle]:
             if c.fails >= 3:
                 continue                                   # 통신 두절 중에는 값이 없으므로 저장하지 않음
             vw = c.view()
+            running = c.ch in recorded_ids
             self.data.power_sample(c.ch, ts, dict(
-                status=c.status, set_v=c.cv, set_a=c.cc, volt=round(c.v, 4), curr=round(c.a, 5), ocp=c.ocp,
-                step=vw["step"], cycle=vw["cycle"],
-                elapsed_s=round(time.monotonic() - (c.run.t0 if c.run else c.manual_t0), 1)))
+                status=c.status, set_v=c.cv, set_a=c.cc,
+                volt=round(c.v, 4) if running else None, curr=round(c.a, 5) if running else None,
+                ocp=c.ocp, step=vw["step"], cycle=vw["cycle"],
+                elapsed_s=round(time.monotonic() - (c.run.t0 if c.run else c.manual_t0), 1) if running else 0))
         if int(time.time()) % 60 == 0 and self.data.free_gb() < self.cfg.disk_warn_gb:
             self._raise("AL-07", f"{ALARMS['AL-07']} ({self.data.free_gb():.1f} GB)")
         self.updated.emit(self.snapshot())
@@ -490,6 +518,14 @@ class DeviceHub(QObject):
         c.on = False
         self._end(c, status)
         c.status = "READY" if c.assign else "OFF"
+        self._activate_limits(c, "function" if c.assign else "test")
+
+    def _activate_limits(self, c: Channel, scope: str):
+        """운전 방식에 맞는 저장 기준을 채널의 실시간 감시 기준으로 전환한다."""
+        current = self.cfg.test_i_limits if scope == "test" else self.cfg.i_limits
+        voltage = self.cfg.test_v_limits if scope == "test" else self.cfg.v_limits
+        c.i_min, c.i_max = current.get(str(c.ch), [None, None])
+        c.v_min, c.v_max = voltage.get(str(c.ch), [None, None])
 
     # ================================================================ commands (UI -> call())
     def test_power_set(self, chs, v, a):
@@ -497,6 +533,11 @@ class DeviceHub(QObject):
             self.psu[i].set_cv_cc(v, a)
             self.ch[i].cv, self.ch[i].cc = v, a
             self.ch[i].i_hold = time.monotonic() + self.cfg.i_check_delay_s
+        self.cfg.test_power_cv_cc = [float(v), float(a)]
+        try:
+            self.cfg.save()
+        except Exception as e:  # noqa
+            self.log.write("ERROR", f"Test Power 출력 설정 저장 실패: {e}")
         self.log.write("POWER", f"Set Values P{chs}: {v:.2f} V / {a:.2f} A")
 
     def test_power_on(self, chs, on: bool, record: bool = True):
@@ -508,6 +549,7 @@ class DeviceHub(QObject):
                 continue
             try:
                 if on:
+                    self._activate_limits(c, "test")
                     self.psu[i].output(True)
                     c.on = True
                     c.i_hold = time.monotonic() + self.cfg.i_check_delay_s
@@ -556,23 +598,28 @@ class DeviceHub(QObject):
                     self._power_off(c, "챔버 정지로 중단")
         self.log.write("CHAMBER", "STOP")
 
-    def assign(self, chs, func_name, ocp, cycles, log_s, i_limits=False):
-        """i_limits=(min, max) 를 주면 전류 기준도 함께 설정 (False = 기준은 그대로 둠)."""
+    def assign(self, chs, func_name, ocp, cycles, log_s, i_limits=False, v_limits=False):
+        """체크한 유휴 채널에 Function을 할당하고 요청한 기준만 함께 적용한다."""
         done = []
         for i in chs:
             if self.ch[i].run:
                 continue
             self.ch[i].assign = Assign(func_name, ocp, cycles, log_s)
+            if not self.ch[i].manual:
+                self._activate_limits(self.ch[i], "function")
             done.append(i)
             if self.ch[i].status in ("OFF", "READY"):
                 self.ch[i].status = "READY"
         self.log.write("USER", f"할당 P{chs} ← {func_name} OCP {ocp} Cycle {cycles} Log {log_s}s")
         if i_limits is not False and done:
-            self.set_current_limits(done, *i_limits)
+            self.set_current_limits(done, *i_limits, scope="function")
+        if v_limits is not False and done:
+            self.set_voltage_limits(done, *v_limits, scope="function")
         if done:
-            first = self.ch[done[0]]
+            first_i = self.cfg.i_limits.get(str(done[0]), [None, None])
+            first_v = self.cfg.v_limits.get(str(done[0]), [None, None])
             preset = {"name": func_name, "ocp": float(ocp), "cycles": int(cycles), "log_s": float(log_s),
-                      "i_limits": [first.i_min, first.i_max]}
+                      "i_limits": list(first_i), "v_limits": list(first_v)}
             recent = [p for p in (self.cfg.recent_function_assignments or [])
                       if isinstance(p, dict) and p.get("name") != func_name]
             self.cfg.recent_function_assignments = [preset, *recent][:5]
@@ -592,7 +639,8 @@ class DeviceHub(QObject):
                 continue
             out.append({"name": name, "ocp": float(raw.get("ocp", self.cfg.psu_i_max)),
                         "cycles": max(1, int(raw.get("cycles", 1))), "log_s": float(raw.get("log_s", 1.0)),
-                        "i_limits": raw.get("i_limits", [None, None])})
+                        "i_limits": raw.get("i_limits", [None, None]),
+                        "v_limits": raw.get("v_limits", [None, None])})
             seen.add(name)
             if len(out) >= limit:
                 return out
@@ -600,7 +648,7 @@ class DeviceHub(QObject):
             if name in seen:
                 continue
             out.append({"name": name, "ocp": float(self.cfg.psu_i_max), "cycles": 1, "log_s": 1.0,
-                        "i_limits": [None, None]})
+                        "i_limits": [None, None], "v_limits": [None, None]})
             if len(out) >= limit:
                 break
         return out
@@ -609,20 +657,25 @@ class DeviceHub(QObject):
         """메인 카드 우클릭에서 최근 설정으로 한 채널에 Function을 할당한다."""
         lim = preset.get("i_limits", [None, None])
         lim = tuple(lim[:2]) if isinstance(lim, (list, tuple)) and len(lim) >= 2 else (None, None)
+        vlim = preset.get("v_limits", [None, None])
+        vlim = tuple(vlim[:2]) if isinstance(vlim, (list, tuple)) and len(vlim) >= 2 else (None, None)
         self.assign([ch], preset["name"], preset.get("ocp", self.cfg.psu_i_max),
-                    preset.get("cycles", 1), preset.get("log_s", 1.0), i_limits=lim)
+                    preset.get("cycles", 1), preset.get("log_s", 1.0), i_limits=lim, v_limits=vlim)
         self.info.emit(f"P{ch:02d} ← {preset['name']} 빠른 할당 완료")
 
     # ---- 전류 기준 Min/Max (2026-11-13)
-    def set_current_limits(self, chs, lo, hi):
+    def set_current_limits(self, chs, lo, hi, scope="active"):
         """lo/hi = None 이면 그 쪽 기준은 사용 안 함. 실행 중에도 바꿀 수 있다."""
+        limits = self.cfg.test_i_limits if scope == "test" else self.cfg.i_limits
         for i in chs:
             c = self.ch[i]
-            c.i_min, c.i_max = lo, hi
+            if scope == "active" or (scope == "function" and not c.manual and bool(c.assign or c.run)) or (
+                scope == "test" and not c.run and (c.manual or not c.assign)):
+                c.i_min, c.i_max = lo, hi
             if lo is None and hi is None:
-                self.cfg.i_limits.pop(str(i), None)
+                limits.pop(str(i), None)
             else:
-                self.cfg.i_limits[str(i)] = [lo, hi]
+                limits[str(i)] = [lo, hi]
         try:
             self.cfg.save()
         except Exception as e:  # noqa
@@ -631,6 +684,26 @@ class DeviceHub(QObject):
         self.log.write("USER", f"전류 기준 P{list(chs)}: Min {fmt(lo)} A / Max {fmt(hi)} A")
         self.info.emit(f"{', '.join(f'P{i:02d}' for i in chs)} 전류 기준 Min {fmt(lo)} A / Max {fmt(hi)} A 적용")
 
+    def set_voltage_limits(self, chs, lo, hi, scope="active"):
+        """체크한 채널의 전압 기준만 변경한다. None은 해당 경계를 사용하지 않는다."""
+        limits = self.cfg.test_v_limits if scope == "test" else self.cfg.v_limits
+        for i in chs:
+            c = self.ch[i]
+            if scope == "active" or (scope == "function" and not c.manual and bool(c.assign or c.run)) or (
+                scope == "test" and not c.run and (c.manual or not c.assign)):
+                c.v_min, c.v_max = lo, hi
+            if lo is None and hi is None:
+                limits.pop(str(i), None)
+            else:
+                limits[str(i)] = [lo, hi]
+        try:
+            self.cfg.save()
+        except Exception as e:  # noqa
+            self.log.write("ERROR", f"전압 기준 저장 실패: {e}")
+        fmt = lambda x: "—" if x is None else f"{x:.2f}"
+        self.log.write("USER", f"전압 기준 P{list(chs)}: Min {fmt(lo)} V / Max {fmt(hi)} V")
+        self.info.emit(f"{', '.join(f'P{i:02d}' for i in chs)} 전압 기준 Min {fmt(lo)} V / Max {fmt(hi)} V 적용")
+
     def clear_alarms(self):
         """메인 화면 [알람 전체 해제]: 전류 기준 이탈 알람과 OCP 정지 표시를 지운다."""
         cleared = []
@@ -638,6 +711,9 @@ class DeviceHub(QObject):
             if c.i_alarm:
                 cleared.append(f"P{c.ch:02d} 전류 기준 이탈 ({c.i_alarm})")
                 c.i_alarm = ""
+            if c.v_alarm:
+                cleared.append(f"P{c.ch:02d} 전압 기준 이탈 ({c.v_alarm})")
+                c.v_alarm = ""
             if c.status == "OCP" and not c.on:
                 cleared.append(f"P{c.ch:02d} OCP")
                 c.status = "READY" if c.assign else "OFF"
@@ -651,6 +727,8 @@ class DeviceHub(QObject):
         for i in chs:
             if not self.ch[i].run:
                 self.ch[i].assign = None
+                if not self.ch[i].manual:
+                    self._activate_limits(self.ch[i], "test")
                 done.append(i)
                 if self.ch[i].status == "READY":
                     self.ch[i].status = "OFF"
@@ -670,6 +748,7 @@ class DeviceHub(QObject):
                 continue
             if c.manual:
                 self._power_off(c, "Function 시작")
+            self._activate_limits(c, "function")
             if self.cfg.psu_hw_ocp and not self.cfg.simulate:
                 self._safe(self.psu[i].set_ocp, c.assign.ocp)      # 장비 OCP 도 함께 (1초 주기 감시보다 빠름)
             owner = not any(o.run and o.run.owner for o in self.ch.values())

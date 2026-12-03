@@ -26,7 +26,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QTabWidget, QWidget, QTableWidget,
                                QTableWidgetItem, QLineEdit, QDoubleSpinBox, QSpinBox, QListWidget, QListWidgetItem,
                                QRadioButton, QAbstractItemView, QHeaderView, QFileDialog, QInputDialog, QLabel,
-                               QCheckBox, QButtonGroup, QApplication, QAbstractItemDelegate)
+                               QCheckBox, QButtonGroup, QApplication, QAbstractItemDelegate, QComboBox, QSizePolicy)
 
 from infrastructure.system.config import APP_DIR
 from presentation.graphs.graphs import new_plot, GraphTools
@@ -105,6 +105,7 @@ class FunctionManager(QDialog):
         self.resize(1760, 960)
         v = QVBoxLayout(self)
         self.tabs = QTabWidget()
+        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         v.addWidget(self.tabs, 1)
         self.tabs.addTab(self._tab_run(), "① 채널 할당 · 실행")
         self.tabs.addTab(self._tab_edit(), "② Function 편집")
@@ -130,7 +131,8 @@ class FunctionManager(QDialog):
         h = QHBoxLayout(w)
         left = Panel("채널 할당 현황")
         ll = left.body_layout()
-        self.t_ch = _tbl(["선택", "CH", "Function", "OCP (A)", "Cycle", "전류 기준 (A)", "상태", "진행"])
+        self.t_ch = _tbl(["선택", "CH", "Function", "OCP (A)", "Cycle", "전류 기준 (A)",
+                          "전압 기준 (V)", "상태", "진행"])
         self.t_ch.setRowCount(6)
         self.t_ch.setSelectionMode(QAbstractItemView.NoSelection)
         self.t_ch.setFocusPolicy(Qt.NoFocus)
@@ -189,19 +191,25 @@ class FunctionManager(QDialog):
         self.logs.setValue(1.0)
         self.logs.setSuffix(" s  (DB 1초 고정)")
         self.logs.setEnabled(False)          # 2026-11-04: 데이터 수집 주기 1초 고정 (DB 요구사항)
-        self.lim = LimitInput(self.cfg)      # 2026-11-13: 전류 기준 Min/Max
+        self.lim = LimitInput(self.cfg, show_hint=False)
+        self.vlim = LimitInput(self.cfg, show_hint=False, kind="voltage")
         for r, (lab, wd) in enumerate([("OCP", self.ocp), ("Total Cycle", self.cycles), ("Logging Time", self.logs),
-                                       ("전류 기준", self.lim)]):
+                                       ("전류 기준", self.lim), ("전압 기준", self.vlim)]):
             g.addWidget(QLabel(lab), r, 0)
             g.addWidget(wd, r, 1)
         rl.addLayout(g)
-        rl.addWidget(label("전류 기준: 출력 중 전류가 한 번이라도 Min~Max 를 벗어나면 메인 화면 카드에 알람 "
-                           "([알람 전체 해제] 전까지 유지)", sub=True, size=9))
+        hint = label("전류·전압 기준: 출력 중 측정값이 Min~Max를 벗어나면 알람 (알람 전체 해제 전까지 유지)", sub=True, size=9)
+        hint.setWordWrap(True)
+        rl.addWidget(hint)
         bb = QHBoxLayout()
-        bb.addWidget(button("체크한 채널에 할당", primary=True, h=34, slot=self.do_assign), 2)
-        lb = button("전류 기준만 적용", h=34, slot=self.do_limits)
-        lb.setToolTip("Function 할당은 그대로 두고 체크한 채널의 전류 기준만 바꿈 (실행 중 채널도 가능)")
-        bb.addWidget(lb, 1)
+        self.apply_mode = QComboBox()
+        for name, key in (("전류 기준만 적용", "current"), ("전압 기준만 적용", "voltage"),
+                          ("전류·전압 기준 적용", "both"), ("할당 조건 전체 적용", "all")):
+            self.apply_mode.addItem(name, key)
+        self.apply_mode.setCurrentIndex(3)
+        self.apply_mode.setMinimumWidth(180)
+        bb.addWidget(self.apply_mode, 1)
+        bb.addWidget(button("체크한 채널에 적용", primary=True, h=34, slot=self.do_assign), 1)
         rl.addLayout(bb)
         h.addWidget(right, 2)
         return w
@@ -209,14 +217,20 @@ class FunctionManager(QDialog):
     def refresh(self, s):
         fmt = lambda x: "—" if x is None else f"{x:.2f}"
         for r, d in enumerate(s["channels"]):
-            lim = "미설정" if d.get("i_min") is None and d.get("i_max") is None else f"{fmt(d.get('i_min'))} ~ {fmt(d.get('i_max'))}"
-            if d.get("i_alarm"):
+            ilo, ihi = self.cfg.i_limits.get(str(d["ch"]), [None, None])
+            vlo, vhi = self.cfg.v_limits.get(str(d["ch"]), [None, None])
+            lim = "미설정" if ilo is None and ihi is None else f"{fmt(ilo)} ~ {fmt(ihi)}"
+            if d.get("i_alarm") and d.get("function_running"):
                 lim += "  ⚠ 이탈"
+            vlim = "미설정" if vlo is None and vhi is None else f"{fmt(vlo)} ~ {fmt(vhi)}"
+            if d.get("v_alarm") and d.get("function_running"):
+                vlim += "  ⚠ 이탈"
             vals = [f"P{d['ch']}", d["func"] or "—", f"{d['ocp']:.2f}" if d["func"] else "—",
-                    d["cycles"] or "—", lim, T.STATUS_TEXT.get(d["status"]), d["progress"]]
+                    d["cycles"] or "—", lim, vlim, T.STATUS_TEXT.get(d["status"]), d["progress"]]
             for c, val in enumerate(vals, 1):
                 it = self.t_ch.item(r, c)
-                col = T.STATUS.get(d["status"]) if c == 6 else (T.RED if c == 5 and d.get("i_alarm") else T.TXT)
+                col = T.STATUS.get(d["status"]) if c == 7 else (
+                    T.RED if (c == 5 and "⚠" in lim) or (c == 6 and "⚠" in vlim) else T.TXT)
                 if it is not None and it.text() == str(val) and it.data(Qt.UserRole) == col:
                     continue
                 it = _it(val, color=col)
@@ -252,25 +266,29 @@ class FunctionManager(QDialog):
             )
 
     def do_assign(self):
-        chs, fn = self.checked(), self.selected_func()
-        if not chs or not fn:
-            return info(self, "할당", "채널을 체크하고 Function 을 선택하세요.")
-        lim = self.lim.values()
-        if lim is None:
+        chs = self.checked()
+        if not chs:
+            return info(self, "할당", "채널을 체크하세요.")
+        mode = self.apply_mode.currentData()
+        lim = self.lim.values() if mode in ("current", "both", "all") else False
+        vlim = self.vlim.values() if mode in ("voltage", "both", "all") else False
+        if lim is None or vlim is None:
             return
+        if mode != "all":
+            if lim is not False:
+                self.hub.call(self.hub.set_current_limits, chs, *lim, scope="function")
+            if vlim is not False:
+                self.hub.call(self.hub.set_voltage_limits, chs, *vlim, scope="function")
+            return
+        fn = self.selected_func()
+        if not fn:
+            return info(self, "할당", "Function을 선택하세요.")
         f = self.store.load(fn)
         maxc = max((st.curr for s in f.segments for st in s.steps), default=0)
         if self.ocp.value() < maxc and not confirm(self, "OCP 확인", f"OCP {self.ocp.value()} A 가 Step 최대 전류 {maxc} A 보다 작습니다. 계속할까요?", warn=True):
             return
-        self.hub.call(self.hub.assign, chs, fn, self.ocp.value(), self.cycles.value(), self.logs.value(), i_limits=lim)
-
-    def do_limits(self):
-        chs = self.checked()
-        if not chs:
-            return info(self, "전류 기준", "채널을 체크하세요.")
-        lim = self.lim.values()
-        if lim is not None:
-            self.hub.call(self.hub.set_current_limits, chs, *lim)
+        self.hub.call(self.hub.assign, chs, fn, self.ocp.value(), self.cycles.value(), self.logs.value(),
+                      i_limits=lim, v_limits=vlim)
 
     def do_unassign(self):
         if self.checked():

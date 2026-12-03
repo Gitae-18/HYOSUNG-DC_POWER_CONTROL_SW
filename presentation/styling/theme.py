@@ -96,6 +96,10 @@ QCheckBox::indicator, QTableView::indicator, QListView::indicator {{ width: 15px
 QCheckBox::indicator:hover {{ border: 1px solid {BLU}; }}
 QCheckBox::indicator:checked, QTableView::indicator:checked, QListView::indicator:checked {{ background: {SEL};
     border: 1px solid {BLU}; image: url({asset_url("check.png")}); }}
+QCheckBox[monitorSet="true"]::indicator {{ border-color: {CYN}; }}
+QCheckBox[monitorSet="true"]::indicator:hover {{ border-color: #82E9E9; }}
+QCheckBox[monitorSet="true"]::indicator:checked {{ background: #08777D; border-color: {CYN};
+    image: url({asset_url("check.png")}); }}
 QRadioButton::indicator {{ width: 12px; height: 12px; border-radius: 7px; border: 1px solid {SUB}; background: {INP}; }}
 QRadioButton::indicator:checked {{ background: {BLU}; border: 3px solid {INP}; outline: 1px solid {SUB}; }}
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{ border-color: {DIM}; }}

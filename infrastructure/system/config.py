@@ -66,9 +66,13 @@ class Config:
     wait_tol_t: float = 1.0            # Wait 도달 판정 범위 (미결 3)
     wait_tol_h: float = 3.0
     wait_limit_min: int = 60           # Wait 대기 한도 → AL-04
-    # --- 전류 기준 Min/Max (2026-11-13): Run Function · Test Power 에서 입력, 채널별 저장 {"1": [min, max], ...}
+    # --- Run Function 기준 (채널별). 이전 공통 설정의 키를 유지한다.
     #     출력 중 전류가 한 번이라도 범위를 벗어나면 AL-09 + 메인 카드 알람 (알람 전체 해제 전까지 유지)
     i_limits: dict = field(default_factory=dict)
+    v_limits: dict = field(default_factory=dict)  # 채널별 전압 기준 {"1": [min, max], ...}
+    test_i_limits: dict = field(default_factory=dict)  # Test Power 전용 기준
+    test_v_limits: dict = field(default_factory=dict)
+    test_power_cv_cc: list[float] = field(default_factory=lambda: [14.0, 61.0])  # Test Power 마지막 적용값 [V, A]
     i_check_delay_s: float = 3.0       # 출력 ON·Step 전환 직후 이 시간 동안은 판정 안 함 (전류가 자리잡는 시간)
     # 메인 Power 카드 우클릭의 최근 Function 빠른 할당 목록(최신 순, 최대 5개 사용)
     recent_function_assignments: list[dict] = field(default_factory=list)
@@ -102,6 +106,9 @@ class Config:
             for k in ("nex_sp_t", "nex_sp_h", "chamber_t", "chamber_h"):
                 if k in raw:
                     raw[k] = tuple(raw[k])
+            # 이전 버전의 공통 기준은 최초 로드 때 Test Power 쪽에도 복사한다.
+            raw.setdefault("test_i_limits", dict(raw.get("i_limits") or {}))
+            raw.setdefault("test_v_limits", dict(raw.get("v_limits") or {}))
             known = {f for f in cls.__dataclass_fields__}
             return cls(**{k: v for k, v in raw.items() if k in known})
         cfg = cls()
